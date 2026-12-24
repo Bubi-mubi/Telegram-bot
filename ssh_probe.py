@@ -121,6 +121,14 @@ class BufferedSocket:
             return None
         return self.sock.sendall(data, *args, **kwargs)
 
+    def send(self, data, *args, **kwargs):
+        # paramiko 5.1 Packetizer.write_all calls socket.send() (not sendall)
+        # to emit the client version string; swallow it when pre-sent.
+        if self.suppress_banner and data.startswith(b"SSH-2.0-"):
+            self.suppress_banner = False
+            return len(data)
+        return self.sock.send(data, *args, **kwargs)
+
     def __getattr__(self, name):
         return getattr(self.sock, name)
 
