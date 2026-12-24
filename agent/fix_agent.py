@@ -2,7 +2,9 @@ import importlib.metadata
 import subprocess
 import sys
 
-# Intent 9113: prove that the refreshed requirements are installed in this runner.
+# Intent 9113: install the refreshed requirements in this Fix Agent runner
+# before the same interpreter executes ssh_probe.py.
+subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"], check=True)
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
