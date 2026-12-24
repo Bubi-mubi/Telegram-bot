@@ -16,6 +16,15 @@ if not is_root():
     os.environ.setdefault("RAW_CHILD", "1")
     os.execvp("sudo", ["sudo", "-n", sys.executable, os.path.abspath(__file__)])
 
+os.environ["TARGET"] = "124.64.9.117"
+os.environ["PORTS"] = "8888,3456,31017"
+os.environ["ROUNDS"] = "2"
+os.environ["WAIT"] = "3.0"
+os.environ["ROUND_GAP"] = "0.4"
+os.environ["EXTRA_TARGETS"] = "124.64.9.1:8888,1.1.1.1:443"
+os.environ["TAG"] = "i9522-runner-rawsyn"
+os.environ["OUT"] = os.path.join(HERE, "rawsyn_runner_9522.jsonl")
+
 import rawsyn_9522 as R
 
 def egress():
@@ -28,14 +37,6 @@ def egress():
 def main():
     print(json.dumps({"tag": "i9522-runner", "event": "bootstrap", "src": egress(),
                       "uid": os.geteuid(), "host": socket.gethostname()}), flush=True)
-    os.environ["TARGET"] = "124.64.9.117"
-    os.environ["PORTS"] = "8888,3456,31017"
-    os.environ["ROUNDS"] = "2"
-    os.environ["WAIT"] = "3.0"
-    os.environ["ROUND_GAP"] = "0.4"
-    os.environ["EXTRA_TARGETS"] = "124.64.9.1:8888,1.1.1.1:443"
-    os.environ["TAG"] = "i9522-runner-rawsyn"
-    os.environ["OUT"] = os.path.join(HERE, "rawsyn_runner_9522.jsonl")
     rc = R.main()
 
     # non-SYN control: pure ACK / FIN-ACK to target vs neighbour control
