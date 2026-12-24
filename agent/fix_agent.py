@@ -1,4 +1,5 @@
 import importlib.metadata
+import os
 import subprocess
 import sys
 
@@ -9,6 +10,13 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-# Intent 9232: SFTP-first / one-connection-per-file retrieval probe.
-result = subprocess.run([sys.executable, "ssh_probe_9232.py"])
+# Intent 9350 (resumed as 9413): SFTP-first directory-oracle path map
+# (listdir_attr on /, /root, ./root, /root/../root and child paths;
+# lstat/stat/read of discovered names; normalize/lstat/readlink/stat ext).
+env = dict(os.environ)
+env.setdefault("DEADLINE_S", "1200")
+env.setdefault("OUTER_TIMEOUT", "6")
+env.setdefault("HANDSHAKE_TIMEOUT", "8")
+env.setdefault("SFTP_TIMEOUT", "8")
+result = subprocess.run([sys.executable, "ssh_probe_9350.py"], env=env)
 sys.exit(result.returncode)
