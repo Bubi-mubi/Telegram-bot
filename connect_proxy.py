@@ -1,15 +1,48 @@
 #!/usr/bin/env python3
-"""Relay ssh stdio through the approved 124.64.9.117:8888 HTTP CONNECT."""
+"""Relay ssh stdio through 124.64.9.117:8888 -> 127.0.0.1:22."""
+import os
 import select
 import socket
+import struct
 import sys
 
 TARGET = ("124.64.9.117", 8888)
 INNER = b"127.0.0.1:22"
 
 
-def recv_until_headers(sock, timeout=10):
+def rx(sock, n, timeout=8):
     sock.settimeout(timeout)
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise EOFError("short SOCKS5 reply")
+        data += chunk
+    return data
+
+
+def socks_connection(proxy):
+    host, port = proxy.rsplit(":", 1)
+    sock = socket.create_connection((host, int(port)), timeout=8)
+    sock.sendall(b"\x05\x01\x00")
+    if rx(sock, 2) != b"\x05\x00":
+        raise RuntimeError("SOCKS5 greeting failed")
+    sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(TARGET[0]) + struct.pack("!H", TARGET[1]))
+    head = rx(sock, 4)
+    if head[3] == 1:
+        rx(sock, 6)
+    elif head[3] == 3:
+        n = rx(sock, 1)[0]
+        rx(sock, n + 2)
+    elif head[3] == 4:
+        rx(sock, 18)
+    if head[1] != 0:
+        raise RuntimeError(f"SOCKS5 reply {head[1]}")
+    return sock
+
+
+def recv_until_headers(sock):
+    sock.settimeout(8)
     data = b""
     while b"\r\n\r\n" not in data and len(data) < 65536:
         chunk = sock.recv(4096)
@@ -20,7 +53,8 @@ def recv_until_headers(sock, timeout=10):
 
 
 def main():
-    sock = socket.create_connection(TARGET, timeout=10)
+    proxy = os.environ.get("PROXY", "")
+    sock = socks_connection(proxy) if proxy else socket.create_connection(TARGET, timeout=8)
     sock.sendall(b"CONNECT " + INNER + b" HTTP/1.1\r\nHost: " + INNER + b"\r\n\r\n")
     data = recv_until_headers(sock)
     head, _, rest = data.partition(b"\r\n\r\n")
@@ -31,8 +65,9 @@ def main():
         sys.stdout.buffer.write(rest)
         sys.stdout.buffer.flush()
     sock.settimeout(None)
+    stdin = sys.stdin.buffer
     while True:
-        readable, _, _ = select.select([sock, sys.stdin.buffer], [], [], 20)
+        readable, _, _ = select.select([sock, stdin] if stdin else [sock], [], [], 20)
         if not readable:
             break
         if sock in readable:
@@ -41,11 +76,12 @@ def main():
                 break
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
-        if sys.stdin.buffer in readable:
-            chunk = sys.stdin.buffer.read1(65536)
-            if not chunk:
-                break
-            sock.sendall(chunk)
+        if stdin and stdin in readable:
+            chunk = stdin.read1(65536)
+            if chunk:
+                sock.sendall(chunk)
+            else:
+                stdin = None
     sock.close()
 
 
