@@ -161,7 +161,7 @@ def open_transport(proxy):
     transport.auth_timeout = 12
     security = transport.get_security_options()
     security.kex = ("diffie-hellman-group14-sha1", "diffie-hellman-group14-sha256",
-                    "curve25519-sha256", "ecdh-sha2-nistp256",
+                    "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256",
                     "diffie-hellman-group-exchange-sha256")
     security.key_types = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256")
     security.ciphers = ("aes256-cbc", "aes128-cbc", "aes256-ctr", "aes128-ctr")
