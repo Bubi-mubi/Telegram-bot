@@ -259,7 +259,11 @@ async def sweep_ports(ports, start_idx, end_idx, deadline, result):
         polls, ok, per = await gate_wait(g_end)
         if not ok:
             log({"phase": "gate_timeout", "idx": idx, "polls": polls})
-            break
+            # window can stay closed for minutes; keep waiting until deadline
+            # instead of abandoning the whole sweep after one 60s gate timeout
+            if time.monotonic() >= deadline:
+                break
+            continue
         chunk = ports[idx:min(end_idx, idx + batch)]
         base = idx
 
@@ -803,6 +807,10 @@ def main():
             "ont_80": ctrl_probe("192.168.1.1", 80),
             "loopback_3456": ctrl_probe("127.0.0.1", 3456),
             "lan_3456": ctrl_probe("192.168.1.4", 3456),
+            # live re-confirm of the previously 502-refused LAN ports
+            "lan_22": ctrl_probe("192.168.1.4", 22),
+            "lan_2222": ctrl_probe("192.168.1.4", 2222),
+            "lan_10022": ctrl_probe("192.168.1.4", 10022),
         }
         result["controls"] = ctrls
         log({"phase": "controls", "c": {k: (v.get("kind"),
