@@ -63,6 +63,22 @@ DEADLINE = float(os.environ.get("DEADLINE_S", "1800"))
 OUTER_TO = float(os.environ.get("OUTER_TIMEOUT", "6.5"))
 CONN_TO = float(os.environ.get("CONNECT_TIMEOUT", "8.0"))
 REQ_TO = float(os.environ.get("REQ_TIMEOUT", "6.5"))
+# Intent 9292 (resume of run 51607507588): that run spent 502s in the known-open
+# re-confirm (T0+min(0.35*DEADLINE,420) + 500s join) and then every port probe
+# burned ~60s in ensure() (up to 14 hops * 6.5s + sleeps) twice (retries=2),
+# so 12 threads only completed 136 probes and a whole 200-port chunk never
+# finished -> scanned=0 / next_index=0.  Caps below bound one probe to
+# ENSURE_TO (few hops) + REQ_TO and let progress advance port by port.
+ENSURE_TO = float(os.environ.get("ENSURE_TO", "12"))
+ENSURE_TRIES = int(os.environ.get("ENSURE_TRIES", "2"))
+PROBE_RETRIES = int(os.environ.get("PROBE_RETRIES", "1"))
+KNOWN_CAP_S = float(os.environ.get("KNOWN_CAP_S", "60"))
+PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "15"))
+WINDOW_BURST = int(os.environ.get("WINDOW_BURST", "25"))
+# Intent 9312: bound re-queueing.  A port whose tunnel keeps timing out was
+# re-queued forever in the stub test and pinned the frontier at the same index;
+# after MAX_REQUEUE rollbacks the timeout is accepted as the verdict.
+MAX_REQUEUE = int(os.environ.get("MAX_REQUEUE", "2"))
 NTHREADS = int(os.environ.get("NTHREADS", "12"))
 CHUNK = int(os.environ.get("CHUNK", "200"))
 NONCE = "I9243_" + str(int(time.time()))
@@ -263,7 +279,8 @@ class Tunnel:
 
     def ensure(self, deadline):
         tries = 0
-        while time.time() < deadline and tries < len(HOPS) * 2:
+        d = min(deadline, time.time() + ENSURE_TO)
+        while time.time() < d and tries < ENSURE_TRIES:
             hop = HOPS[(self.hop_i + tries) % len(HOPS)]
             try:
                 self.s = open_tunnel(hop)
@@ -275,7 +292,9 @@ class Tunnel:
                 with LOCK:
                     WINDOW_STATES["open_fail_" + type(exc).__name__] += 1
                 tries += 1
-                time.sleep(0.4 * min(tries, 5))
+                time.sleep(0.3 * tries)
+                # rotate starting hop so the next attempt is a different hop
+                self.hop_i = (self.hop_i + 3) % len(HOPS)
         with LOCK:
             WINDOW_STATES["closed"] += 1
         return False
@@ -288,12 +307,14 @@ class Tunnel:
                 pass
         self.s = None
 
-    def probe(self, port, path="/", retries=2):
+    def probe(self, port, path="/", retries=None):
         """Return (kind, status, body, nbody, hop)."""
+        if retries is None:
+            retries = PROBE_RETRIES
         last = ("timeout", "", "", 0)
         for attempt in range(retries):
             if self.s is None:
-                if not self.ensure(time.time() + 60):
+                if not self.ensure(time.time() + ENSURE_TO):
                     last = ("timeout", "", "no-tunnel", 0)
                     continue
             try:
@@ -373,7 +394,7 @@ def live_confirm_known(known_ports):
         res = {"port": p, "paths": {}}
         try:
             for path in probes[p]:
-                kind, status, body, nbody, hop = t.probe(p, path, retries=2)
+                kind, status, body, nbody, hop = t.probe(p, path)
                 res["paths"][path] = {"kind": kind, "status": status[:120],
                                       "body": body[:300], "nbody": nbody,
                                       "hop": ("%s:%d" % hop) if hop else None}
@@ -392,7 +413,7 @@ def live_confirm_known(known_ports):
 
     def run(tid, plist):
         for p in plist:
-            if time.time() > T0 + min(DEADLINE * 0.35, 420):
+            if time.time() > T0 + min(KNOWN_CAP_S, DEADLINE * 0.2):
                 break
             try:
                 one(tid, p)
@@ -406,7 +427,7 @@ def live_confirm_known(known_ports):
         th.start()
         threads.append(th)
     for th in threads:
-        th.join(timeout=max(1.0, T0 + min(DEADLINE * 0.4, 500) - time.time()))
+        th.join(timeout=max(1.0, T0 + min(KNOWN_CAP_S, DEADLINE * 0.2) + 10 - time.time()))
     log({"phase": "known_confirm_done",
          "n": len(KNOWN_RESULTS),
          "open_ports": sorted([int(k) for k, v in KNOWN_RESULTS.items()
@@ -415,7 +436,7 @@ def live_confirm_known(known_ports):
 
 
 # ----------------------------- phase 1 --------------------------------------
-def sweep(remaining, start_index, deadline):
+def sweep(remaining, start_index, deadline, end_index=None):
     chunks = []
     for i in range(start_index, len(remaining), CHUNK):
         chunk = remaining[i:i + CHUNK]
@@ -439,6 +460,45 @@ def sweep(remaining, start_index, deadline):
             return chunks[i]
 
     stop = threading.Event()
+    # Intent 9292: per-port cursor.  The previous run never completed a 200-port
+    # chunk, so PROGRESS["scanned"] stayed 0 and next_index stayed at start.
+    # A single shared cursor lets next_index advance as each port is probed.
+    stop_at = len(remaining) if end_index is None else min(len(remaining), end_index)
+    port_cursor = {"i": start_index}
+    pending = []          # ports rolled back because the window closed (timeout)
+    rqcount = {}          # index -> how many times it was rolled back
+    last_log = {"t": 0.0}
+
+    def take_port():
+        with idx_lock:
+            if pending:
+                i = pending.pop()
+                return i, remaining[i]
+            i = port_cursor["i"]
+            if i >= stop_at:
+                return None
+            port_cursor["i"] = i + 1
+            return i, remaining[i]
+
+    def requeue(i):
+        with idx_lock:
+            rqcount[i] = rqcount.get(i, 0) + 1
+            pending.append(i)
+
+    def rq_times(i):
+        with idx_lock:
+            return rqcount.get(i, 0)
+
+    def _frontier_locked():
+        # caller must already hold idx_lock (threading.Lock is NOT reentrant:
+        # calling frontier() from inside "with idx_lock:" deadlocked the run)
+        if pending:
+            return min(min(pending), port_cursor["i"])
+        return port_cursor["i"]
+
+    def frontier():
+        with idx_lock:
+            return _frontier_locked()
 
     def worker(tid):
         t = Tunnel(tid)
@@ -446,42 +506,66 @@ def sweep(remaining, start_index, deadline):
         local_scanned = 0
         try:
             while not stop.is_set() and time.time() < deadline:
-                got = grab()
-                if got is None:
-                    break
-                base_idx, chunk = got
-                for port in chunk:
-                    if time.time() >= deadline:
+                # Intent 9292: do NOT consume a port index while the 8888
+                # window is closed.  Run 51607507588 advanced no index at all
+                # because every probe burned ~60s inside ensure().
+                if t.s is None:
+                    t.ensure(time.time() + ENSURE_TO)
+                    if t.s is None:
+                        with LOCK:
+                            WINDOW_STATES["wait_closed"] += 1
+                        time.sleep(1.0)
+                        continue
+                # One open window: burst several ports while the keep-alive
+                # tunnel survives (503 refused keeps it open); a timeout means
+                # the window closed -> go back to waiting without losing index.
+                burst = 0
+                while burst < WINDOW_BURST and t.s is not None and \
+                        not stop.is_set() and time.time() < deadline:
+                    item = take_port()
+                    if item is None:
                         stop.set()
                         break
+                    i, port = item
                     try:
-                        kind, status, body, nbody, hop = t.probe(port, "/", retries=2)
+                        kind, status, body, nbody, hop = t.probe(port, "/")
                     except Exception as exc:
                         kind, status, body, nbody, hop = (
                             "timeout", "", type(exc).__name__, 0, t.hop)
+                        t.close()
+                    burst += 1
+                    if kind == "timeout" and rq_times(i) < MAX_REQUEUE:
+                        # window closed mid-request: this is not a real
+                        # verdict, so roll the index back and wait for reopen
+                        # (do NOT count it in COUNTS).
+                        requeue(i)
+                        with LOCK:
+                            WINDOW_STATES["timeout_requeued"] += 1
+                            PROGRESS["next_index"] = frontier()
+                        break
                     record(port, kind, status, body, nbody, hop, "/")
+                    if kind == "timeout":
+                        # rolled back MAX_REQUEUE times: accept timeout verdict
+                        with LOCK:
+                            WINDOW_STATES["timeout_accepted"] += 1
                     local[kind] += 1
                     local_scanned += 1
-                with idx_lock:
-                    state["done_chunks"] += 1
-                    # next_index = earliest chunk start not yet handed out
-                    nxt = state["next"]
-                    state["next_index"] = chunks[nxt][0] if nxt < len(chunks) else len(remaining)
-                with LOCK:
-                    PROGRESS["scanned"] += len(chunk)
-                    PROGRESS["chunks_done"] = state["done_chunks"]
-                    PROGRESS["next_index"] = state["next_index"]
-                    COUNTS.update(local)
-                    local.clear()
-                    local_scanned = 0
-                    log({"phase": "sweep_progress",
-                         "scanned": PROGRESS["scanned"],
-                         "target": len(remaining) - start_index,
-                         "next_index": PROGRESS["next_index"],
-                         "counts": dict(COUNTS), "hits": len(HITS),
-                         "window_states": dict(WINDOW_STATES),
-                         "t_done": state["done_chunks"],
-                         "t_total": len(chunks)})
+                    with LOCK:
+                        PROGRESS["scanned"] += 1
+                        PROGRESS["chunks_done"] = 0
+                        PROGRESS["next_index"] = frontier()
+                        COUNTS.update(local)
+                        local.clear()
+                        local_scanned = 0
+                        now = time.time()
+                        if now - last_log["t"] >= PROGRESS_EVERY:
+                            last_log["t"] = now
+                            log({"phase": "sweep_progress",
+                                 "scanned": PROGRESS["scanned"],
+                                 "target": len(remaining) - start_index,
+                                 "next_index": PROGRESS["next_index"],
+                                 "counts": dict(COUNTS), "hits": len(HITS),
+                                 "window_states": dict(WINDOW_STATES)})
         finally:
             t.close()
 
@@ -492,6 +576,10 @@ def sweep(remaining, start_index, deadline):
     for th in threads:
         th.join(timeout=max(1.0, deadline - time.time() + 5))
     stop.set()
+    with idx_lock:
+        state["next_index"] = _frontier_locked()
+        PROGRESS["next_index"] = state["next_index"]
+        PROGRESS["pending"] = len(pending)
     return state["next_index"]
 
 
@@ -515,7 +603,7 @@ def confirm_hits(hits, deadline):
                 paths = ["/"]
             rec["confirm"] = {}
             for path in paths:
-                kind, status, body, nbody, hop = t.probe(p, path, retries=2)
+                kind, status, body, nbody, hop = t.probe(p, path)
                 rec["confirm"][path] = {"kind": kind, "status": status[:140],
                                         "body": body[:400], "nbody": nbody}
                 if kind in OPEN_KINDS and path == "/version" and \
@@ -547,6 +635,8 @@ def main():
             "remaining_after_known_split": len(remaining),
         }
         start_index = int(os.environ.get("SCAN_START", "0"))
+        end_index = os.environ.get("SCAN_END")
+        end_index = int(end_index) if end_index not in (None, "") else None
         # Phase 0: live re-confirm known-open 46 + extra (22, 20001)
         if os.environ.get("SKIP_KNOWN", "0") != "1":
             live_confirm_known(KNOWN_OPEN_46 + EXTRA_KNOWN)
@@ -558,12 +648,13 @@ def main():
 
         # Phase 1: sweep the remaining ports
         sweep_deadline = T0 + min(DEADLINE * 0.80, max(60.0, DEADLINE - 300))
-        next_index = sweep(remaining, start_index, sweep_deadline)
+        next_index = sweep(remaining, start_index, sweep_deadline, end_index=end_index)
         result["sweep"] = {"start_index": start_index,
+                            "end_index": end_index,
                             "remaining": len(remaining),
                             "scanned": PROGRESS["scanned"],
                             "next_index": next_index,
-                            "completed": next_index >= len(remaining),
+                            "completed": next_index >= (end_index or len(remaining)),
                             "counts": dict(COUNTS),
                             "window_states": dict(WINDOW_STATES),
                             "samples": SAMPLE}
@@ -584,6 +675,7 @@ def main():
         "known_ports_probed": len(KNOWN_RESULTS),
         "scanned": PROGRESS["scanned"],
         "next_index": PROGRESS["next_index"],
+        "next_offset": PROGRESS["next_index"],
         "completed": PROGRESS["next_index"] >= len(remaining) if result["reclassify"] else None,
         "counts": dict(COUNTS),
         "window_states": dict(WINDOW_STATES),

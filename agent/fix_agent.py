@@ -13,11 +13,22 @@ for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
 env = dict(os.environ)
-env.setdefault("DEADLINE_S", "1800")
+env.setdefault("DEADLINE_S", "1200")
 env.setdefault("OUTER_TIMEOUT", "6.5")
 env.setdefault("CONNECT_TIMEOUT", "8.0")
 env.setdefault("REQ_TIMEOUT", "6.5")
-env.setdefault("NTHREADS", "12")
+env.setdefault("NTHREADS", "32")
 env.setdefault("CHUNK", "200")
+# Intent 9312 (fixed resume engine of run 51607507588): the previous run spent
+# 502s in the known re-confirm and ~60s per port inside ensure(), so it swept
+# 0 ports.  Caps below bound one probe attempt to a single hop try and make the
+# port cursor advance port by port only while a tunnel is open.
+env.setdefault("ENSURE_TO", "12")
+env.setdefault("ENSURE_TRIES", "1")
+env.setdefault("PROBE_RETRIES", "1")
+env.setdefault("KNOWN_CAP_S", "60")
+env.setdefault("PROGRESS_EVERY", "15")
+env.setdefault("WINDOW_BURST", "25")
+env.setdefault("MAX_REQUEUE", "2")
 result = subprocess.run([sys.executable, "scan_9226.py"], env=env)
 sys.exit(result.returncode)
