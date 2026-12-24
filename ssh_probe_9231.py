@@ -168,8 +168,12 @@ def cap_pty(transport, nonce):
                           nonce + "_PTY_END" in out)
     res["pty_devpts"] = "/dev/pts/" in out or "/dev/tty" in out
     flat = out.replace("\r\n", "\n").replace("\r", "\n")
-    ups = re.findall(r"(\d+\.\d+)\s+(\d+\.\d+)", flat)
-    eps = [int(x) for x in re.findall(r"(?<!\d)(1[6-9]\d{8})(?!\d)", flat)]
+    # strip every echo of our nonce first: the nonce itself embeds an epoch-like
+    # number (I9231_<epoch>) which otherwise contaminates the epoch samples.
+    flat_nonce_free = flat.replace(nonce, "<NONCE>")
+    ups = re.findall(r"(\d+\.\d+)\s+(\d+\.\d+)", flat_nonce_free)
+    eps = [int(x) for x in
+           re.findall(r"(?<!\d)(1[6-9]\d{8})(?!\d)", flat_nonce_free)]
     res["pty_uptime_samples"] = [u[0] for u in ups]
     res["pty_epoch_samples"] = eps
     if len(ups) >= 2:
@@ -452,8 +456,9 @@ def build_summary():
             d["pty_real_sshd_count"] = len(prs)
             d["pty_devpts_count"] = sum(1 for r in authed if r.get("pty_devpts"))
             d["pty_markers_count"] = sum(1 for r in authed if r.get("pty_markers"))
-            d["pty_uptime_deltas"] = sorted({r.get("pty_uptime_delta")
-                                             for r in authed})[:10]
+            d["pty_uptime_deltas"] = sorted(
+                {r.get("pty_uptime_delta") for r in authed
+                 if r.get("pty_uptime_delta") is not None})[:10]
             d["pty_epoch_deltas"] = sorted({r.get("pty_epoch_delta")
                                             for r in authed
                                             if r.get("pty_epoch_delta") is not None})[:10]
