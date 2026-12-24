@@ -9,6 +9,7 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-# Intent 9232: SFTP-first / one-connection-per-file retrieval probe.
-result = subprocess.run([sys.executable, "ssh_probe_9232.py"])
+# Intent 9249: channel-order controlled SFTP retrieval probe
+# (exec-first+SFTP-2nd / SFTP-first / exec-first+SFTP-3rd, one op per fresh connection).
+result = subprocess.run([sys.executable, "ssh_probe_9249.py"])
 sys.exit(result.returncode)
