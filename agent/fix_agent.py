@@ -9,5 +9,8 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-result = subprocess.run([sys.executable, "ssh_probe.py"])
+# Intent 9231: capability-matrix probe (one capability per fresh connection,
+# capability issued as the FIRST channel).  The capability is chosen from the
+# branch name (intent-9231-cap-<alias>) so each runner job tests only one.
+result = subprocess.run([sys.executable, "ssh_probe_9231.py"])
 sys.exit(result.returncode)
