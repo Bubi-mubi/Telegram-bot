@@ -205,7 +205,8 @@ async def _any_window_open(timeout=4.0):
 
 
 async def sweep_window_aware(ports, timeout, passive, concurrency, deadline,
-                             poll_interval=6.0, start_index=0):
+                             poll_interval=6.0, start_index=0,
+                             max_closed_wait=180.0, chunk_size=2400):
     """Sweep only while the 8888 CONNECT window actually answers (200), and
     sleep/poll while closed.  open = bytes actually sent by the peer
     (200_bytes); hollow 200 with 0 bytes is counted separately and never
@@ -220,18 +221,34 @@ async def sweep_window_aware(ports, timeout, passive, concurrency, deadline,
     polls = 0
     closed_sleeps = 0
     window_states = Counter()
+    closed_wait = 0.0
+    bypassed_chunks = 0
     while idx < len(ports) and time.monotonic() < deadline:
-        open_now, per = await _any_window_open(4.0)
+        t_poll = time.monotonic()
+        open_now, per = await _any_window_open(2.0)
         polls += 1
         window_states["open" if open_now else "closed"] += 1
         if not open_now:
-            closed_sleeps += 1
-            log({"phase": "window_closed", "next_index": idx,
-                 "poll": polls, "closed_sleeps": closed_sleeps,
+            # Intent 9235: the previous run (51593759304) burned ~1150s of the
+            # 1200s sweep budget in 126 closed polls (poll ~9.1s: 6s sleep +
+            # up to 4s check) and swept only 2400 ports.  Bound the total
+            # closed-wait and, once exceeded, sweep chunks anyway while
+            # recording that the window was closed for that chunk.
+            if closed_wait < max_closed_wait:
+                closed_sleeps += 1
+                log({"phase": "window_closed", "next_index": idx,
+                     "poll": polls, "closed_sleeps": closed_sleeps,
+                     "closed_wait_s": round(closed_wait, 1),
+                     "window_states": dict(window_states)})
+                await asyncio.sleep(poll_interval)
+                closed_wait += time.monotonic() - t_poll
+                continue
+            bypassed_chunks += 1
+            log({"phase": "window_gate_bypass", "next_index": idx,
+                 "poll": polls, "closed_wait_s": round(closed_wait, 1),
+                 "bypassed_chunks": bypassed_chunks,
                  "window_states": dict(window_states)})
-            await asyncio.sleep(poll_interval)
-            continue
-        chunk = ports[idx:idx + 1200]
+        chunk = ports[idx:idx + chunk_size]
         base = idx
 
         async def one(kp):
@@ -259,8 +276,10 @@ async def sweep_window_aware(ports, timeout, passive, concurrency, deadline,
         idx += len(chunk)
         log({"phase": "sweep_progress", "scanned": scanned, "target": len(ports),
              "next_index": idx, "counts": dict(counts), "hits": len(hits),
+             "window_open": open_now, "bypassed_chunks": bypassed_chunks,
              "window_states": dict(window_states)})
-    return hits, counts, scanned, idx, empty_sample, dict(window_states)
+    return (hits, counts, scanned, idx, empty_sample, dict(window_states),
+            bypassed_chunks)
 
 
 # ------------------------- blocking nested connector -------------------------
@@ -527,21 +546,27 @@ def main():
         log({"phase": "known_ports", "result": known})
 
         # --- Phase 1: window-aware sweep of the remaining range
-        hits, counts, scanned, next_index, empty_sample, wstates = asyncio.run(
+        max_closed_wait = float(os.environ.get("MAX_CLOSED_WAIT", "180"))
+        chunk_size = int(os.environ.get("CHUNK_SIZE", "2400"))
+        hits, counts, scanned, next_index, empty_sample, wstates, bypassed_chunks = asyncio.run(
             sweep_window_aware(ports, timeout=inner_timeout, passive=passive,
                                concurrency=concurrency, deadline=sweep_deadline,
                                poll_interval=poll_interval,
-                               start_index=start_index))
+                               start_index=start_index,
+                               max_closed_wait=max_closed_wait,
+                               chunk_size=chunk_size))
         result["sweep"] = {"range": port_env, "start_index": start_index,
                             "scanned": scanned, "target": len(ports),
                             "next_index": next_index,
                             "counts": dict(counts), "hits": len(hits),
                             "window_states": wstates,
+                            "bypassed_chunks": bypassed_chunks,
                             "hollow_200_sample": empty_sample,
                             "completed": next_index >= len(ports)}
         log({"phase": "sweep_done", "scanned": scanned, "target": len(ports),
              "next_index": next_index, "counts": dict(counts),
-             "hits": len(hits), "window_states": wstates})
+             "hits": len(hits), "window_states": wstates,
+             "bypassed_chunks": bypassed_chunks})
         result["hits"] = hits
 
         # --- Phase 2: protocol probes on hits (and known ports when window 200)
@@ -619,6 +644,8 @@ def main():
         "next_index": result["sweep"].get("next_index"),
         "completed": result["sweep"].get("completed"),
         "window_states": result["sweep"].get("window_states"),
+        "bypassed_chunks": result["sweep"].get("bypassed_chunks"),
+        "start_index": result["sweep"].get("start_index"),
         "hollow_200_sample": result["sweep"].get("hollow_200_sample"),
         "counts": result["sweep"].get("counts"),
         "hits": result["hits"][:200],
