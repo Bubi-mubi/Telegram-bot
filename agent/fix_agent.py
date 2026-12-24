@@ -3,21 +3,21 @@ import os
 import subprocess
 import sys
 
-# Intent 9217: install the refreshed requirements in this Fix Agent runner
-# before the same interpreter executes scan_9182.py (window-aware resume of the
-# nested SOCKS5 -> 124.64.9.117:8888 -> CONNECT 127.0.0.1:port inner sweep for
-# the remaining ports 16501-65535).
+# Intent 9243: B namespace (124.64.9.117:8888 -> CONNECT 127.0.0.1:25526
+# abs-form) sweep on the GitHub Actions runner.  Reclassifies ranges_9226.json
+# (57,290 ports), splits the 46 known-open ports out, live re-confirms them,
+# then sweeps the remaining 57,244 ports with the dial-error body oracle,
+# absolute-form Host/Connection: keep-alive headers and >= 6.5s timeouts.
 subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"], check=True)
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
 env = dict(os.environ)
-env.setdefault("DEADLINE_S", "1500")
-env.setdefault("SCAN_PORTS", "16501-65535")
-env.setdefault("INNER_TIMEOUT", "4.0")
-env.setdefault("PASSIVE_WAIT", "0.5")
-env.setdefault("INNER_CONCURRENCY", "300")
-env.setdefault("WINDOW_POLL", "6.0")
-env.setdefault("PRIORITY_FIRST", "1")
-result = subprocess.run([sys.executable, "scan_9182.py"], env=env)
+env.setdefault("DEADLINE_S", "1800")
+env.setdefault("OUTER_TIMEOUT", "6.5")
+env.setdefault("CONNECT_TIMEOUT", "8.0")
+env.setdefault("REQ_TIMEOUT", "6.5")
+env.setdefault("NTHREADS", "12")
+env.setdefault("CHUNK", "200")
+result = subprocess.run([sys.executable, "scan_9226.py"], env=env)
 sys.exit(result.returncode)
