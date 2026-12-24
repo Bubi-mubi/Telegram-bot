@@ -1,4 +1,5 @@
 import importlib.metadata
+import os
 import subprocess
 import sys
 
@@ -9,7 +10,15 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-# Intent 9249: channel-order controlled SFTP retrieval probe
-# (exec-first+SFTP-2nd / SFTP-first / exec-first+SFTP-3rd, one op per fresh connection).
-result = subprocess.run([sys.executable, "ssh_probe_9249.py"])
+# Intent 9291: CONNECT destination-notation variant probe (10 notation variants
+# + github.com:22 control per hop; banner / host_key_sha256 / KEXINIT; deep
+# login + nonce exec + read-only retrieval if a variant leaves the hop template).
+env = dict(os.environ)
+env.setdefault("DEADLINE_S", "900")
+env.setdefault("OUTER_TIMEOUT", "6")
+env.setdefault("HANDSHAKE_TIMEOUT", "8")
+env.setdefault("BURST_K", "12")
+env.setdefault("STAGGER_MS", "5")
+env.setdefault("REUSE_TRY", "1")
+result = subprocess.run([sys.executable, "probe_9291.py"], env=env)
 sys.exit(result.returncode)
