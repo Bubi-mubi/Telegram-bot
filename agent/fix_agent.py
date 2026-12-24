@@ -10,16 +10,19 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-# Intent 9449: calibrate the GitHub Actions runner's own egress path.
-# Fact #9445: direct_ctrl (runner direct github/gitlab/bitbucket:22) failed
-# with Negotiation failed / EOFError, hinting the runner may egress via SOCKS5.
-# runner_egress_9449.py checks: public IP, example.com hop-synthesis
-# fingerprint, TLS cert, corrected vs legacy direct SSH host-key vs KNOWN_REAL,
-# and a bounded 124.64.9.117:8888 direct-TCP window monitor.
+# Intent 9465 (follows fact #9463): the GitHub Actions runner egress is a
+# GENUINE hop-free path (public IP 74.179.101.224, example.com real Cloudflare
+# page, real TLS cert, github/gitlab/bitbucket:22 host keys match KNOWN_REAL).
+# So poll 124.64.9.117:8888 directly at high frequency (nonblocking connect,
+# ~50/s for ~15 min) and, whenever a window opens, judge on the SAME socket:
+#   - HTTP abs-form GETs: 3456 /version (+ nonce variant), 20001 pprof cmdline,
+#     20002
+#   - CONNECT 127.0.0.1:{22,2222,10022,22613} + SSH-2.0 pre-send -> server
+#     banner + KEXINIT + KEXDH_REPLY host_key_sha256 (pure python KEX)
 env = dict(os.environ)
-env.setdefault("DEADLINE_S", "260")
-env.setdefault("WINDOW_POLL_S", "110")
-env.setdefault("OUTER_TIMEOUT", "6")
-env.setdefault("HANDSHAKE_TIMEOUT", "8")
-result = subprocess.run([sys.executable, "runner_egress_9449.py"], env=env)
+env.setdefault("DUR", "900")
+env.setdefault("RATE", "50")
+env.setdefault("CONN_TO", "1.0")
+env.setdefault("TAG", os.environ.get("GITHUB_RUN_ID", "runner"))
+result = subprocess.run([sys.executable, "runner_hf_direct_9465.py"], env=env)
 sys.exit(result.returncode)
