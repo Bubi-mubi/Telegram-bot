@@ -777,3 +777,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+# trigger run with pool_9139.b64 present (intent 9139)
