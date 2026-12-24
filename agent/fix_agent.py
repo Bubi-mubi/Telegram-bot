@@ -10,18 +10,18 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-# Intent 9380 (resume of 9308/9334/9358): pre-send pipelined SSH probe.
-# CONNECT + SSH-2.0 client banner are sent in ONE write on the very socket
-# that just returned CONNECT 200, then banner -> KEXINIT -> ssh-userauth
-# happen on that same socket; auth + unique nonce exec + read-only collection.
+# Intent 9452 (resume of 9431/9393): runner-vantage 8888 -> CONNECT 192.168.1.1:80
+# ONT session chain on ONE keep-alive socket (GET / token -> POST / CUAdmin
+# single attempt -> menu_BJ.gch -> POST / menuSucc -> getpage/dhcpinfo/wan/
+# register pages), plus same-hop 127.0.0.1:1 control and direct 8888 polling.
 env = dict(os.environ)
 env.setdefault("DEADLINE_S", "1200")
 env.setdefault("OUTER_TIMEOUT", "6")
-env.setdefault("HEAD_TIMEOUT", "8")
-env.setdefault("BANNER_TIMEOUT", "6")
-env.setdefault("HANDSHAKE_TIMEOUT", "8")
-env.setdefault("AUTH_BUDGET", "8.0")
-env.setdefault("EXEC_TIMEOUT", "5.0")
+env.setdefault("HEAD_TIMEOUT", "6")
+env.setdefault("REQ_TIMEOUT", "3.0")
+env.setdefault("CHAIN_BUDGET", "14")
 env.setdefault("BURST_K", "12")
-result = subprocess.run([sys.executable, "ssh_probe_9308.py"], env=env)
+env.setdefault("LOGIN_CAP", "3")
+env.setdefault("DIRECT_THREADS", "4")
+result = subprocess.run([sys.executable, "ont_chain_9452.py"], env=env)
 sys.exit(result.returncode)
