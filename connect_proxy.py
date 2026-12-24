@@ -61,10 +61,13 @@ def main():
     first = head.split(b"\r\n", 1)[0]
     if not first.startswith(b"HTTP/") or b" 200 " not in first:
         raise RuntimeError("CONNECT rejected " + first.decode("latin1", "replace"))
-    # Some target listeners wait for the client banner before sending theirs.
-    # Give OpenSSH an identification string immediately, then relay the stream.
-    sys.stdout.buffer.write(b"SSH-2.0-OpenSSH_7.4\r\n")
-    sys.stdout.buffer.flush()
+    # ProxyCommand stdout is the remote byte stream.  The target may send its
+    # SSH banner in the same recv() as the CONNECT response, so forward any
+    # leftover bytes before entering the relay loop.  Never inject a synthetic
+    # banner here: OpenSSH would mistake it for the server identification.
+    if rest:
+        sys.stdout.buffer.write(rest)
+        sys.stdout.buffer.flush()
     sock.settimeout(None)
     stdin = sys.stdin.buffer
     while True:
