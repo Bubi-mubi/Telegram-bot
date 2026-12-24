@@ -265,13 +265,19 @@ def main():
             want = [int(x) for x in TARGET_PORTS.split(",") if x.strip()]
             expanded = []
             seen0 = set()
-            for p in want:
-                for q in (p, p - 1, p + 1):
+            if os.environ.get("TARGET_EXACT", "") == "1":
+                for q in want:
                     if q not in seen0 and 1 <= q <= 65535:
                         seen0.add(q)
                         expanded.append(q)
+            else:
+                for p in want:
+                    for q in (p, p - 1, p + 1):
+                        if q not in seen0 and 1 <= q <= 65535:
+                            seen0.add(q)
+                            expanded.append(q)
             result["target_ports"] = expanded
-            probe_deadline2 = T0 + min(DEADLINE * 0.85, 1200)
+            probe_deadline2 = T0 + min(DEADLINE * 0.85, 4200)
             for idx, port in enumerate(expanded):
                 if time.monotonic() > probe_deadline2:
                     break
