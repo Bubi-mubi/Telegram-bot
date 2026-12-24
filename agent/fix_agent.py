@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 
-# Intent 9208: route-surface adjudication on the B namespace listener
+# Intent 9237 (resume of 9208): route-surface adjudication on the B namespace listener
 # (124.64.9.117:8888 -> CONNECT 127.0.0.1:25526 abs-form -> 20002 / 20001).
 # Runs the untried file-reading route candidates (file_storage / readfile /
 # GetProfileInfo variants), the incomplete extra34 POST sweep (5,832 paths),
@@ -15,6 +15,10 @@ for package in ("anyio", "certifi", "requests"):
 
 env = dict(os.environ)
 env.setdefault("DEADLINE_S", "1200")
-env.setdefault("NTHREADS", "6")
-result = subprocess.run([sys.executable, "route_probe_9208.py"], env=env)
+env.setdefault("BURST_K", "8")
+env.setdefault("OUTER_TIMEOUT", "6")
+env.setdefault("HEAD_TIMEOUT", "8")
+env.setdefault("RESP_TIMEOUT", "6")
+env.setdefault("STATE_EVERY_S", "15")
+result = subprocess.run([sys.executable, "route_probe_9237.py"], env=env)
 sys.exit(result.returncode)
