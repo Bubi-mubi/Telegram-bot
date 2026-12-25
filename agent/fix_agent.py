@@ -10,11 +10,13 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"
 for package in ("anyio", "certifi", "requests"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
 
-# Intent 9488 (resume of 9424/9455/9473): decisive SSH exec-layer
-# discriminator battery (ssh_probe_9424.py) -- pre-send pipelined SSH then
-# one streaming battery exec (wc/rc/self-consistency/sleep8 timing/read-only)
-# plus a second exec on the same transport.  EXEC_TIMEOUT is now actually
-# honored by exec_stream; the client banner is sent only once.
+# Intent 9991/10032: chunk-arrival timing discriminator restricted to the
+# only 2 hops whose SSH KEX -> auth -> nonce exec succeeded in fact #9736
+# (47.91.29.151:8585, 47.238.134.126:9098; port 22/2222).  Streams a command
+# whose writes are spaced by sleep 2 and measures whether the bytes arrive in
+# separate chunks (real sshd) or a single chunk at a fixed ~5s (stateless
+# nonce-aware synthesizer); then re-queries uptime/epoch on the SAME transport
+# (exec2) to check for a delta.  DIRECT_PRESEND is only for the local mock.
 env = dict(os.environ)
 env.setdefault("DEADLINE_S", "1200")
 env.setdefault("OUTER_TIMEOUT", "6")
@@ -22,9 +24,10 @@ env.setdefault("HEAD_TIMEOUT", "8")
 env.setdefault("BANNER_TIMEOUT", "6")
 env.setdefault("HANDSHAKE_TIMEOUT", "8")
 env.setdefault("AUTH_BUDGET", "8.0")
-env.setdefault("EXEC_TIMEOUT", "25.0")
-env.setdefault("BATTERY_BUDGET", "90.0")
-env.setdefault("TIMING_SLEEP", "8")
+env.setdefault("EXEC_TIMEOUT", "30.0")
 env.setdefault("BURST_K", "12")
-result = subprocess.run([sys.executable, "ssh_probe_9424.py"], env=env)
+env.setdefault("STAGGER_MS", "5")
+env.setdefault("MAX_ACTIVE", "96")
+env.setdefault("DIRECT_PRESEND", "0")
+result = subprocess.run([sys.executable, "ssh_probe_chunk_9991.py"], env=env)
 sys.exit(result.returncode)
