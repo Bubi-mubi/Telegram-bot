@@ -26,7 +26,7 @@ for package in ("anyio", "certifi", "requests", "paramiko"):
 env = dict(os.environ)
 env.setdefault("DEADLINE_S", "5400")
 env.setdefault("DST_IP", "192.168.1.4")
-env.setdefault("SCAN_START", "27000")
+env.setdefault("SCAN_START", "51000")
 env.setdefault("SWEEP_TIMEOUT", "3.0")
 env.setdefault("INNER_CONCURRENCY", "300")
 env.setdefault("CHUNK", "1000")
