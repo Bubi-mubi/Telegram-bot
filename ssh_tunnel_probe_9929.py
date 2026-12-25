@@ -77,6 +77,13 @@ PROBE_WAIT = float(os.environ.get("PROBE_WAIT", "0.8"))
 OUTER_TIMEOUT = float(os.environ.get("OUTER_TIMEOUT", "6"))
 MAX_OUTSTANDING = int(os.environ.get("MAX_OUTSTANDING", "3"))
 
+# smoke-only knob (intent 10112): local paramiko 5.1.0 mock sshd only offers
+# rsa-sha2-256/512 host keys, which are absent from ssh_probe.FIXED_KEYS.
+# Empty by default -> production uses FIXED_KEYS unchanged.
+KEYS_OVERRIDE = tuple(x for x in os.environ.get("KEYS_OVERRIDE", "").split(",")
+                      if x.strip())
+KEY_TYPES = KEYS_OVERRIDE or sp.FIXED_KEYS
+
 NONCE = "I9929_%d" % int(time.time())
 BASE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
 OUT_JSONL = os.environ.get("OUT_JSONL", os.path.join(BASE, "results_9929.jsonl"))
@@ -113,10 +120,29 @@ def utc():
 
 
 def bump(key, port=None):
+    """Increment a counter.
+
+    Bug fix (intent 10094, fact 10090): the per-port counters
+    ssh_banner/kex_ok/auth_ok/nonce_seen/readonly_ok are initialised as int
+    scalars (STATS above), but bump(key, port) used to assume STATS[key] was a
+    dict and died with AttributeError: 'int' object has no attribute 'get' on
+    the very first bump("ssh_banner", port) inside ssh_chain -> whole SSH
+    chain aborted as gate_ssh_error.  Now: dict counters (opens/classified)
+    keep the per-port map; scalar counters are incremented as a total and the
+    per-port breakdown is recorded in "<key>_by_port".
+    """
     with LOCK:
         if port is not None:
-            d = STATS.setdefault(key, {})
-            d[str(port)] = d.get(str(port), 0) + 1
+            cur = STATS.get(key, 0)
+            if isinstance(cur, dict):
+                cur[str(port)] = cur.get(str(port), 0) + 1
+            else:
+                STATS[key] = (cur or 0) + 1
+                per = STATS.get(key + "_by_port")
+                if not isinstance(per, dict):
+                    per = {}
+                    STATS[key + "_by_port"] = per
+                per[str(port)] = per.get(str(port), 0) + 1
         else:
             STATS[key] = STATS.get(key, 0) + 1
 
@@ -206,7 +232,7 @@ def ssh_chain(sock, banner_buf, port, row, via="direct"):
         transport.auth_timeout = HANDSHAKE_TIMEOUT
         sec = transport.get_security_options()
         sec.kex = sp.FIXED_KEX
-        sec.key_types = sp.FIXED_KEYS
+        sec.key_types = KEY_TYPES
         sec.ciphers = sp.FIXED_CIPHERS
         sec.digests = sp.FIXED_DIGESTS
         sec.compression = ("none",)
@@ -666,7 +692,8 @@ def main():
         "head_timeout": HEAD_TIMEOUT, "banner_timeout": BANNER_TIMEOUT,
         "handshake_timeout": HANDSHAKE_TIMEOUT, "auth_budget": AUTH_BUDGET,
         "exec_timeout": EXEC_TIMEOUT, "battery_budget": BATTERY_BUDGET,
-        "out": OUT_JSONL, "pool": info, "runner": os.environ.get("RUNNER_NAME"),
+        "out": OUT_JSONL, "pool": info, "keys_override": list(KEYS_OVERRIDE),
+        "key_types": list(KEY_TYPES), "runner": os.environ.get("RUNNER_NAME"),
         "workflow": os.environ.get("GITHUB_WORKFLOW"), "ts": utc()},
         ensure_ascii=False), flush=True)
 
