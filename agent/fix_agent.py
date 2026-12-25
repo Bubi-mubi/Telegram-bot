@@ -3,13 +3,18 @@ import os
 import subprocess
 import sys
 
-# Intent 9913 (resume of 9873): after run 51766499079 the q20002 residual
-# queue is fully drained (idx 5551/5551) and q20001 is at idx 1408/6080.
-# This run resumes q20001 from idx 2848 to the end (3,232 items), and the hop
-# worker now skips combos whose queue is exhausted so q20001 is not slowed by
-# empty q20002 combos.  Filters remain those of 9852 (23B e2ad795d7c02
-# synthetic fingerprint, hit_clean counter fix).  Logs: R9913/STATE_9913/
-# SUMMARY_9913; plus 3448B 3c065523db11 template registered as synthetic fp.
+# Intent 9990 (route resume 9913b): the 56 q20001 items that were NEVER
+# observed in ANY of runs 9800/9852/9873/9913 (fact #9985 / 9984) are consumed
+# from a LIST (route_probe_9913b.py -> resume_items_9913b.json), replacing the
+# index-based cursor whose _requeue() idx-=1 race lost 391 of 3,232 items in
+# run 51776413959.  No index arithmetic: _take() pops the head of `pending`,
+# a timeout puts the SAME item back (head for the first 3 tries, then tail),
+# and an item is marked done only after an actual HTTP response.
+# Logs: R9913B / STATE_9913B / SUMMARY_9913B (items list + outcome
+# distribution: synthetic_baseline_eq / synth_fp / timeout / no_head / ...).
+# On a clean hit the same runner does the read-only followups
+# (agent.json, /etc/ssh/sshd_config, authorized_keys) via do_followups.
+# Hop-synthesis is possible (#9520).
 #
 # (inherited from 9852) Intent 9852 (resume of 9800/9834): same B-namespace route surface, but
 #   * the 23B sha8 e2ad795d7c02 template ('/alps/\r\nprofile\r\n_links'),
@@ -32,6 +37,6 @@ env.setdefault("OUTER_TIMEOUT", "6")
 env.setdefault("HEAD_TIMEOUT", "8")
 env.setdefault("RESP_TIMEOUT", "6")
 env.setdefault("STATE_EVERY_S", "15")
-env.setdefault("RESUME_IDX", "20002:5551,20001:2848")
-result = subprocess.run([sys.executable, "route_probe_9913.py"], env=env)
+env.setdefault("MAX_REQUEUE_HEAD", "3")
+result = subprocess.run([sys.executable, "route_probe_9913b.py"], env=env)
 sys.exit(result.returncode)
