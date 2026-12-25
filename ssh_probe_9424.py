@@ -700,10 +700,6 @@ def run_window(hop, sock):
         wrap = sp.BufferedSocket(sock, banner)
         wrap.suppress_banner = True
         transport = paramiko.Transport(wrap)
-        # The client banner was already pre-sent (sp.LOCAL_VERSION); make
-        # paramiko's version string match it so the KEX exchange hash uses the
-        # same V_C, and BufferedSocket.send() swallows the duplicate send().
-        transport.local_version = sp.LOCAL_VERSION
         transport.banner_timeout = BANNER_TIMEOUT
         transport.handshake_timeout = HANDSHAKE_TIMEOUT
         transport.auth_timeout = HANDSHAKE_TIMEOUT
