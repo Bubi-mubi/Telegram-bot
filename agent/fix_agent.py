@@ -3,12 +3,16 @@ import os
 import subprocess
 import sys
 
-# Intent 9347 (deploy of intent 9319 scanner): LAN direct-CONNECT full-port
-# sweep of 192.168.1.4 through 124.64.9.117:8888 from the GitHub Actions
-# runner.  Window-gated, chunk-requeue, per-port cursor (SCAN_START/next_index),
-# controls 127.0.0.1:1 / 192.168.1.1:80 / 127.0.0.1:3456 / 192.168.1.4:3456,
-# protocol-specific verification (3456 /version, 20001, 20002, 31017, 64097,
-# 64098, 5005 ADB) and fixed-KEX SSH BatchMode login matrix + nonce exec.
+# Intent 9726 (resume of intent 9319 scanner, fact #9820): LAN direct-CONNECT
+# full-port sweep of 192.168.1.4 through 124.64.9.117:8888 from the GitHub
+# Actions runner.  Minimal-diff patch of scan_9319.py:
+#   CHUNK 1000, SWEEP_TIMEOUT (timeout_head) 3.0s, INNER_CONCURRENCY 300,
+#   controls 7종 probed AFTER the sweep, sweep spends attempts only on the
+#   hops the gate reported OPEN, relaxed chunk requeue (full-chunk failure
+#   only), next_index checkpoint state_9726.json (default SCAN_START=1000 =
+#   port 983), HOPS 7-list from hops_9726.json, verdict = extra bytes /
+#   >39B head / presend protocol reply on the same socket (3456 /version,
+#   SSH banner) with hollow open200 excluded.
 subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"], check=True)
 for package in ("anyio", "certifi", "requests", "paramiko"):
     print(f"INSTALLED {package}=={importlib.metadata.version(package)}", flush=True)
@@ -16,12 +20,14 @@ for package in ("anyio", "certifi", "requests", "paramiko"):
 env = dict(os.environ)
 env.setdefault("DEADLINE_S", "5400")
 env.setdefault("DST_IP", "192.168.1.4")
-env.setdefault("SCAN_START", "0")
-env.setdefault("SWEEP_TIMEOUT", "5.0")
-env.setdefault("INNER_CONCURRENCY", "150")
-env.setdefault("CHUNK", "200")
-env.setdefault("GATE_POLL_TIMEOUT", "120")
+env.setdefault("SCAN_START", "1000")
+env.setdefault("SWEEP_TIMEOUT", "3.0")
+env.setdefault("INNER_CONCURRENCY", "300")
+env.setdefault("CHUNK", "1000")
+env.setdefault("GATE_POLL_TIMEOUT", "30")
 env.setdefault("WINDOW_POLL", "4.0")
 env.setdefault("VERIFY_THREADS", "16")
-result = subprocess.run([sys.executable, "scan_9319.py"], env=env)
+env.setdefault("STATE_FILE", "state_9726.json")
+env.setdefault("HOPS_FILE", "hops_9726.json")
+result = subprocess.run([sys.executable, "scan_9726.py"], env=env)
 sys.exit(result.returncode)
