@@ -13,7 +13,10 @@ import sys
 #   i9869: resumed at SCAN_START=10000 = port 9992 per SUMMARY_9726 next_index;
 #   MAX_REQUEUE_CHUNKS=0 because the 3-attempt requeue spent 18 of 28 open
 #   windows on near-identical all-timeout chunks (9000 ports / 4698.8s)
-#   port 983), HOPS 7-list from hops_9726.json, verdict = extra bytes /
+#   port 983), i9952: resumed at SCAN_START=27000 = port 26997 per
+#   SUMMARY_9726 from run 51768751645 (idx 10000->27000, timeout 16075/reset
+#   925, hits 0, controls all hollow 200), HOPS 7-list from hops_9726.json,
+#   verdict = extra bytes /
 #   >39B head / presend protocol reply on the same socket (3456 /version,
 #   SSH banner) with hollow open200 excluded.
 subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"], check=True)
@@ -23,7 +26,7 @@ for package in ("anyio", "certifi", "requests", "paramiko"):
 env = dict(os.environ)
 env.setdefault("DEADLINE_S", "5400")
 env.setdefault("DST_IP", "192.168.1.4")
-env.setdefault("SCAN_START", "10000")
+env.setdefault("SCAN_START", "27000")
 env.setdefault("SWEEP_TIMEOUT", "3.0")
 env.setdefault("INNER_CONCURRENCY", "300")
 env.setdefault("CHUNK", "1000")
